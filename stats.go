@@ -5,8 +5,8 @@ package conveyor
 //
 // Reading resets the windows, so wire exactly one consumer to Stats.
 type Stats struct {
-	// InFlight counts the conveyor's own items — one per live ItemProcessor call. Child items of a lane's work are
-	// not counted; their work shows up as branch occupancy instead.
+	// InFlight counts the conveyor's own items — one per ItemProcessor call, until the item completes and its Defer
+	// functions return. Child items of a lane's work are not counted; their work shows up as branch occupancy instead.
 	InFlight    Gauge
 	LiveWorkers Gauge      // worker goroutines alive for root items
 	Units       []UnitStat // one entry per node and branch, in creation order (index 0 is the implicit start stage)

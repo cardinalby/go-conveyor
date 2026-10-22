@@ -16,9 +16,9 @@ import (
 //	Pool (FanOut.AddPool)   never            a task running              SetLimit(n): n tasks at once
 //	Lane (FanOut.AddLane)   any number       a child not yet moved on    always 1 (like the conveyor's start)
 //
-// The runtime asks branch.lane and charges the slot to a fresh child item or to the scheduling item accordingly (see
-// run.startWork). AddPool and AddLane build the same branch, set lane accordingly and hand back a different handle
-// (poolHandle, laneHandle), which exposes just the methods of its kind, so a type assertion to the other kind fails.
+// The runtime asks branch.isLane and charges the slot to a fresh child item or to the scheduling item accordingly
+// (see run.startWork). AddPool and AddLane build the same branch and hand back a different handle (poolHandle,
+// laneHandle), which exposes just the methods of its kind, so a type assertion to the other kind fails.
 // A Lane left without nodes still runs its work as child items: each one runs and finishes in the entrance, like a
 // root item of a conveyor with no nodes.
 //
@@ -113,9 +113,6 @@ type branch struct {
 	*series // the branch's own interior series; series.start is the branch's unit. Always empty for a pool.
 
 	fanout *fanOut
-	// lane records that the branch was built by AddLane: its work runs as child items, even with no interior nodes.
-	// A pool's work runs as plain tasks charged to the scheduling item (see run.startWork).
-	lane   bool
 	handle Branch // the *poolHandle or *laneHandle handed out for this branch
 	name   string // optional user-given name (WithName); empty -> positional in String
 	no     int    // 1-based position among its fan-out's branches, for the positional name
@@ -128,6 +125,13 @@ func (b *branch) String() string {
 		return b.name
 	}
 	return fmt.Sprintf("%s.%d", b.fanout, b.no)
+}
+
+// isLane reports whether the branch was built by AddLane: its work runs as child items, even with no interior nodes.
+// A pool's work runs as plain tasks charged to the scheduling item (see run.startWork).
+func (b *branch) isLane() bool {
+	_, ok := b.handle.(*laneHandle)
+	return ok
 }
 
 func (b *branch) NewTask(fn TaskFunc) Task {

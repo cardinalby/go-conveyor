@@ -330,8 +330,8 @@ function assignNode(node: ResolvedNode, slotKeys: Map<string, string>, fills: Ma
   for (const branch of node.branches) {
     if (branch.kind !== "lane" || branch.nodes.length === 0) continue;
     // The lane's own entrance participates in the sliding system too, exactly like the conveyor's own implicit
-    // start (see nodes/StartBox) — but only once it has interior nodes to be an entrance *to*; an empty lane
-    // behaves like a pool and stays on TaskStrip's fading-badge rendering instead (see nodes/LaneBox). No queue of
+    // start (see nodes/StartBox) — but only once it has interior nodes to be an entrance *to*; an empty lane's
+    // children never move, so it stays on TaskStrip's fading-badge rendering instead (see nodes/LaneBox). No queue of
     // its own (see conveyor.Lane), so its keyFor only ever needs to cover this one, body-only assignment.
     const entranceKeyByItem = assignBody(branch.id, 1, branch.inBody, keyAssigner(branch.lanePaths), slotKeys);
     markBlocked(branch.blockedLeaving, fills, entranceKeyByItem);

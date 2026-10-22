@@ -163,6 +163,7 @@ See the [docs](docs/README.md) for guides on these features:
 - [Conditional MoveTo](docs/6_conditional-move-to.md)
 - [Observability](docs/7_observability.md)
 - [Shutdown](docs/9_shutdown.md)
+- [Item cleanup with Defer](docs/11_item-cleanup.md)
 - [Design FAQ](docs/10_design_faq.md)
 
 ## [★ Interactive demo](https://cardinalby.github.io/go-conveyor/)

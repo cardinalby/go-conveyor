@@ -24,7 +24,7 @@ on how many items are alive all follow from that.
 
 A **branch** is a `Pool` or a `Lane` — the two kinds of thing a fan-out fans out to. They share one implementation
 (`branch`) and one unit apiece; the only difference is whether the work runs as child items. `AddPool` and `AddLane`
-are the *same* call, differing only in `branch.lane` and the interface handed back. A `Lane` left without nodes is
+are the *same* call, differing only in the interface handed back (`branch.isLane` checks it). A `Lane` left without nodes is
 legal: its work still runs as child items, each one running and finishing in the entrance, like a root item of a
 conveyor with no nodes (and pinned at concurrency 1 since `Lane` has no `SetLimit`).
 
@@ -393,9 +393,9 @@ The in-package `assignHook` observes every hand-out (a sync pull or a reservatio
 
 `startWork` decides where the slot is charged:
 
-- a **`Lane`** (`branch.lane` is true): a child item is created and holds the branch's start gate itself, giving it up on its
+- a **`Lane`** (`branch.isLane()`): a child item is created and holds the branch's start gate itself, giving it up on its
   first move (or at its completion, on a lane with no interior nodes);
-- a **`Pool`** (`branch.lane` is false): the work cannot travel, so the slot is charged to the scheduling item for the duration,
+- a **`Pool`** (otherwise): the work cannot travel, so the slot is charged to the scheduling item for the duration,
   and the callback gets a cached non-movable context (`withPoolWork` on the body's context, carrying its collection)
   whose use in a move or a `Wait` panics and which `Schedule` accepts.
 
@@ -567,6 +567,21 @@ so by then it is canceled: no younger item enters a node the aborted one did not
 
 Slots are released and the context canceled before a child's outcome is reported, so a parent joining the task group sees
 the branch already released.
+
+**`Defer`** functions (`item.defers`, root items only) run in `completeItem` after `finishItem` and the context
+cancel, with the effective error, through `runDefers`. It runs them with Go's own `defer`, so they run last first and
+the rest still run if one panics, and it releases `mu` while they run: the item holds no slots, so nobody waits on its
+cleanup except what must. `inFlight` is decremented only after them, so `SetItemLimit` (and with it the worker count)
+still counts an item in cleanup, and the drain timeout treats it as in flight — it cannot stop them, `Run` waits.
+
+`Conveyor.Defer` resolves the root item from `ctx`: the item the context carries (for pool and `RetainFor` work, the
+owner of its task group), then up through `parentGroup.it` for a lane child. Work running with `ctx` keeps every item on
+that chain from completing, so a registration always lands before `completeItem` takes the list; a finished root means
+a goroutine that outlived its item and panics with `ErrStaleContext` (a silent no-op would lose the cleanup).
+
+There is no per-child `Defer`: a child's cleanup would run after its lane entrance is freed and with its body's context
+still live, and which work counts as the child's (its interior nodes, not its parent's fan-out) is hard to state. A
+child that needs cleanup joins its work (`TaskGroup.Wait`) and uses Go's `defer`.
 
 **Shutdown** has two triggers — the `Run` context being canceled, or an item error. Both go through
 `markShutdownLocked` (under `mu`): it sets `stopCreating`, records the first `trigger` with

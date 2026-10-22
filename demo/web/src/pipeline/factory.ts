@@ -11,8 +11,9 @@ export function newPool(branchCount: number): PoolBranch {
   return { id: newId("p"), kind: "pool", name: "", limit: 1, delayMs: defaultLaneDelayMs(branchCount), tasksPerItem: 1 };
 }
 
-/** A lane for a fan-out that will end up with branchCount branches in total, with no interior nodes yet — looks
- * and behaves like a pool pinned at limit 1 until stages are added (see LaneBranch). */
+/** A lane for a fan-out that will end up with branchCount branches in total, with no interior nodes yet — runs one
+ * child at a time, each finishing in the entrance, so it looks like a pool pinned at limit 1 until stages are added
+ * (see LaneBranch). */
 export function newLane(branchCount: number): LaneBranch {
   return { id: newId("l"), kind: "lane", name: "", entranceName: "", tasksPerItem: 1, delayMs: defaultLaneDelayMs(branchCount), nodes: [] };
 }

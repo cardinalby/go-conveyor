@@ -664,9 +664,6 @@ func (r *run) finishItem(it *item) {
 	for _, u := range r.conveyor.units {
 		r.freeUnit(it, u)
 	}
-	if it.parentGroup == nil {
-		r.inFlight.add(-1)
-	}
 	it.finished = true
 	r.unlink(it)
 }
@@ -819,7 +816,7 @@ func (r *run) grabNext(branchIdx int) (g grabbed, ok bool) {
 // slot is charged to the scheduling item for the duration. Caller holds mu.
 func (r *run) startWork(col *taskCollection, branchIdx int, fn TaskFunc) grabbed {
 	g := grabbed{col: col, fn: fn}
-	if col.branch.lane {
+	if col.branch.isLane() {
 		g.child = r.newChildItem(col)
 	} else {
 		r.occupySlot(col.it, branchIdx)

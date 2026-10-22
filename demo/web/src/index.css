@@ -695,7 +695,7 @@ body,
 }
 
 /* --- pool tasks: a colored badge (see components/shared/ItemBadge) per occupant, fading in/out in place (never
-   moving) — see TaskStrip. Also used by an empty lane, which behaves the same way (see nodes/LaneBox). Positioned
+   moving) — see TaskStrip. Also used by an empty lane, whose children finish in place (see nodes/LaneBox). Positioned
    the same way a moving item is: an absolute layer over plain slot placeholders. */
 
 .task-strip {

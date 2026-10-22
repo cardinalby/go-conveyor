@@ -391,8 +391,28 @@ func (r *run) completeItem(it *item, procErr error) {
 		// Report the child's outcome to the task group that scheduled it — after its slots are freed, so a parent
 		// joining the task group sees the branch already released.
 		it.parentGroup.workDone(effErr, it.lane.start)
+	} else {
+		if len(it.defers) > 0 {
+			r.runDefers(it, effErr)
+		}
+		r.inFlight.add(-1) // only now: SetItemLimit counts the item until its Defer functions return
 	}
 	r.cond.Broadcast()
+}
+
+// runDefers runs the Defer functions of the finished root item it with its outcome err. Go's defer runs them: last
+// registered first, and the rest still run if one panics. mu is released while they run: the item holds no slots any
+// more, so the waiters woken here need not wait for them. Caller holds mu; it is held again on return, also when a
+// function panics.
+func (r *run) runDefers(it *item, err error) {
+	fns := it.defers
+	it.defers = nil
+	r.cond.Broadcast()
+	r.mu.Unlock()
+	defer r.mu.Lock()
+	for _, fn := range fns {
+		defer fn(err)
+	}
 }
 
 // settleOutcome computes the outcome of an item whose processor returned procErr — that error if it is a real

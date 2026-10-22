@@ -729,8 +729,8 @@ func runNodes(
 						childPath := append(append(make([]int, 0, len(path)+1), path...), i+1)
 						// The lane's own entrance behaves exactly like the conveyor's own implicit start: every
 						// child sleeps out its own configured delay here before moving on, whether or not the
-						// lane has any interior nodes to move on to — see runtime.NodeState's doc on why an
-						// empty lane looks and behaves like a pool.
+						// lane has any interior nodes to move on to (on an empty lane each child finishes
+						// here).
 						lanePaths.Enter(id, no, childPath)
 						releaseEntrance := func() { lanePaths.Leave(id, no, childPath) }
 						if sleep(tctx, delays.Get(id), failures, func() bool { return failures.ItemFailed(no) }) {

@@ -117,7 +117,8 @@ So for `Schedule(ctx, messages.NewTask(A), messages.NewTasks(2, B))` from item 1
 `Schedule(ctx, messages.NewTasks(2, C))` from item 2, every interior stage is entered in the order
 `A, B0, B1, C0, C1`.
 
-The ticket is taken at creation, and a child holds the lane's entrance only until its first move. So work an item
+The ticket is taken at creation, and a child holds the lane's entrance only until its first move (on a lane with no
+interior nodes, until it completes). So work an item
 adds later — a second round, or a follow-up scheduled by a child after it has moved off the entrance — is queued
 ahead of younger items' queued work, but a younger item's child that was already created keeps its earlier ticket.
 Strict "all of item 1, then all of item 2" holds for the pattern above: one `Schedule` right after entering.

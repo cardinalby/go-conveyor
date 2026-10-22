@@ -232,7 +232,7 @@ var (
 	// below 1, SetQueueSize or SetItemLimit below 0, an unknown backpressure mode, NewTasks with a negative count.
 	errInvalidValue = errors.New("value out of range")
 
-	// errNilTaskFunc flags a nil callback. The constructors (NewTask, NewTasks) and RetainFor panic with it.
+	// errNilTaskFunc flags a nil callback. The constructors (NewTask, NewTasks), RetainFor and Defer panic with it.
 	errNilTaskFunc = errors.New("nil callback")
 
 	// errTaskReused is panicked with by FanOut.Schedule when a Task is submitted twice (tasks are lazy, stateful and

@@ -93,6 +93,11 @@ type item struct {
 	// called yet. Unlike task groups they are not joined: finishItem drops whatever is left.
 	stageHolds []*stageHold
 
+	// defers are the functions registered by Conveyor.Defer, in registration order — on root items only (a lane
+	// child's registration goes to its root item). completeItem runs them, last first, once the item is finished (see
+	// run.runDefers).
+	defers []func(err error)
+
 	// holds are the releases deferred by this item's admissions to Balanced/Strict fan-outs, one per such admission
 	// still pending (see upstreamHold). Several can be live at once: a retained body keeps its hold while the item
 	// enters the next fan-out, whose admission opens another. Each ends on its own body's progress.

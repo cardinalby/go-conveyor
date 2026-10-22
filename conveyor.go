@@ -8,6 +8,7 @@
 //   - Retain (on a Stage or a FanOut) keeps the node occupied while the item moves on: a stage until the returned
 //     release is called, a fan-out until its work is done. Stage.RetainFor does the same for a background task.
 //   - TaskGroup.Wait waits for retained work later in the item's path.
+//   - Defer runs cleanup once the item and all its work have completed.
 //
 // Most processors need only MoveTo and Schedule. Adaptive rounds add FanOut.Wait; overlapping work across stages
 // adds Retain or RetainFor.
@@ -75,8 +76,8 @@ type Conveyor interface {
 	Run(ctx context.Context, itemProcessor ItemProcessor) error
 
 	// SetItemLimit caps how many items may be in flight across the whole conveyor at once. One item is one
-	// ItemProcessor call, from creation to completion, so this also bounds the number of worker goroutines. 0
-	// means unlimited, the default; a negative n panics. It returns the conveyor for chaining.
+	// ItemProcessor call, from creation to completion (its Defer functions included), so this also bounds the number
+	// of worker goroutines. 0 means unlimited, the default; a negative n panics. It returns the conveyor for chaining.
 	//
 	// It is a global bound on top of the nodes' own limits and does not change any of them.
 	//
@@ -87,6 +88,38 @@ type Conveyor interface {
 	// ItemLimit returns the current cap on items in flight across the whole conveyor, or 0 if unlimited (the
 	// default).
 	ItemLimit() int
+
+	// Defer registers fn to run once the item that ctx belongs to has completed: its ItemProcessor has returned and
+	// all work it started (tasks, lane children, RetainFor tasks) has finished. Use it to release what this work uses,
+	// e.g. a temp file: Go's defer in the ItemProcessor runs too early if the processor returns while a RetainFor task
+	// still reads the file, as on an early error return:
+	//
+	//	path, err := fetchNextDocument(ctx) // saves it to a temp file
+	//	if err != nil {
+	//		return err
+	//	}
+	//	c.Defer(ctx, func(error) { os.Remove(path) })
+	//	if err := upload.MoveTo(ctx); err != nil {
+	//		return err
+	//	}
+	//	upload.RetainFor(ctx, func(ctx context.Context) error { return storage.Upload(ctx, path) })
+	//	if err := index.MoveTo(ctx); err != nil {
+	//		return err // the upload may still read the file
+	//	}
+	//	...
+	//
+	// fn runs whether the item succeeded, failed or was aborted. err is the item's outcome: nil, its error, or a
+	// ShutdownError if the conveyor aborted it. Functions run last registered first, like Go's defer.
+	//
+	// fn runs after the item has left all nodes, so other items do not wait for it. Do not use nodes in fn, and do not
+	// pass the item's context to calls: it is canceled by then. The item counts against SetItemLimit until fn returns,
+	// and Run waits for fn, also after the drain timeout, so keep it short.
+	//
+	// ctx may be the ItemProcessor's or that of any work the item started, e.g. a task that creates a file a later
+	// stage reads. fn always runs for the whole item, also when ctx is a lane child's.
+	//
+	// It panics if fn is nil, if ctx does not belong to an item of this conveyor, or if the item has completed.
+	Defer(ctx context.Context, fn func(err error))
 
 	// StartingStage returns the implicit stage every item starts in. The ItemProcessor code before the item's first
 	// MoveTo runs in it, one item at a time, and the next item is created only when it is free. It has no MoveTo
@@ -231,6 +264,32 @@ func (c *conveyor) ItemLimit() int { return int(c.itemLimit.Load()) }
 type startOwner struct{}
 
 func (startOwner) String() string { return "start" }
+
+// Defer registers fn on the root item ctx acts for (see the Conveyor interface): the item ctx carries, or for a lane
+// child the root item at the end of its owner chain (a child's owner is the item whose task group it runs in). Work
+// running with ctx keeps that root item from completing, so fn is always registered before completeItem takes the
+// list; a finished one means a goroutine that outlived its item.
+func (c *conveyor) Defer(ctx context.Context, fn func(err error)) {
+	if fn == nil {
+		panic(fmt.Errorf("Defer: %w", errNilTaskFunc))
+	}
+	it, err := itemFromContext(ctx)
+	if err != nil {
+		// No item to run fn for, and no error to return: a silent no-op would lose the cleanup.
+		panic(fmt.Errorf("Defer: %w", err))
+	}
+	c.validateItemConveyor(it)
+	r := it.run
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for it.parentGroup != nil {
+		it = it.parentGroup.it
+	}
+	if it.finished {
+		panic(fmt.Errorf("Defer: %w", ErrStaleContext))
+	}
+	it.defers = append(it.defers, fn)
+}
 
 // StartingStage hands out the handle of the implicit start stage (see the Conveyor interface).
 func (c *conveyor) StartingStage() RetainableStage { return startHandle{c.units[0]} }

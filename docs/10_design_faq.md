@@ -144,6 +144,6 @@ cancellation and adds its own.
 
 ---
 
-| Prev                         |
-|------------------------------|
-| [⬅ Shutdown](9_shutdown.md) |
+| Prev                         | Next                                 |
+|------------------------------|--------------------------------------|
+| [⬅ Shutdown](9_shutdown.md) | [Item cleanup ➡](11_item-cleanup.md) |

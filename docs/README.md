@@ -2,13 +2,14 @@
 
 Guides on go-conveyor's pipeline features, split out from the [README](../README.md).
 
-| Operation     | Meaning                                                                     |
-|---------------|-----------------------------------------------------------------------------|
-| `MoveTo`      | Advance the item into a node; leaving a fan-out joins its work.             |
-| `Schedule`    | Register parallel work for a fan-out, before or after entering it.          |
-| `FanOut.Wait` | Join the work scheduled so far without leaving the fan-out.                 |
-| `Retain`      | Keep the current node occupied while the item moves on (see also `RetainFor`). |
-| `TaskGroup.Wait`   | Wait for retained work later in the item's path.                            |
+| Operation        | Meaning                                                                        |
+|------------------|--------------------------------------------------------------------------------|
+| `MoveTo`         | Advance the item into a node; leaving a fan-out joins its work.                |
+| `Schedule`       | Register parallel work for a fan-out, before or after entering it.             |
+| `FanOut.Wait`    | Join the work scheduled so far without leaving the fan-out.                    |
+| `Retain`         | Keep the current node occupied while the item moves on (see also `RetainFor`). |
+| `TaskGroup.Wait` | Wait for retained work later in the item's path.                               |
+| `Defer`          | Run cleanup once the item and all its work have completed.                     |
 
 - [1. Retain previous stage longer](1_retain-previous-stage.md) — keep holding a stage after moving on with `Retain` / `release`, or for background work with `RetainFor` and `TaskGroup.Wait`
 - [2. Queues](2_queues.md) — give a stage a waiting room instead of blocking on entry
@@ -20,3 +21,4 @@ Guides on go-conveyor's pipeline features, split out from the [README](../README
 - [8. Benchmarks](8_benchmarks.md) — throughput vs. a classical channel pipeline across topologies
 - [9. Shutdown](9_shutdown.md) — what happens to in-flight items, dropping items early with `UntilShutdown`, `WithDrainTimeout`
 - [10. Design FAQ](10_design_faq.md) — why the API looks the way it does
+- [11. Item cleanup with Defer](11_item-cleanup.md) — release what an item owns once the item and all its work have completed
