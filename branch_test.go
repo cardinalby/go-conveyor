@@ -179,10 +179,10 @@ func TestLaneEntranceAdmitsOneChildAtATime(t *testing.T) {
 	}
 }
 
-// TestLaneWithoutInteriorNodesActsAsAPool: a lane nobody gave stages to is legal — a topology built from
-// configuration may end up that way — and it degrades to exactly what it is, a pool pinned at concurrency 1. The
-// sharp end is that its work takes the non-travelling path, so it cannot move.
-func TestLaneWithoutInteriorNodesActsAsAPool(t *testing.T) {
+// TestLaneWithoutInteriorNodes: a lane nobody gave stages to is legal — a topology built from configuration may end
+// up that way. Its work still runs as child items, one at a time, each finishing in the entrance like a root item of a
+// conveyor with no nodes. So a move to a conveyor node is a scope error, not the pool panic.
+func TestLaneWithoutInteriorNodes(t *testing.T) {
 	const tasks = 4
 	c := New()
 	fo := c.AddFanOut(WithName("fo"))
@@ -198,8 +198,8 @@ func TestLaneWithoutInteriorNodesActsAsAPool(t *testing.T) {
 			err = fo.Schedule(ctx, lane.NewTasks(tasks, func(cctx context.Context, i int) error {
 				return g.hold(func() error {
 					if i == 0 {
-						// The work runs on the entrance slot, so it has nowhere to go: the pool's panic, not a scope
-						// error. Captured rather than asserted here — see recoveredErr.
+						// The child runs in the lane's scope, and commit is outside it. Captured rather than
+						// asserted here — see recoveredErr.
 						if e := recoveredErr(func() { _ = commit.MoveTo(cctx) }); e != nil {
 							moveErr.Store(e)
 						}
@@ -221,9 +221,9 @@ func TestLaneWithoutInteriorNodesActsAsAPool(t *testing.T) {
 	if !checked.Load() {
 		t.Fatalf("the cannot-move check did not run")
 	}
-	if e, _ := moveErr.Load().(error); e == nil || !errors.Is(e, errCannotMove) {
-		t.Fatalf("moving with an empty lane's task ctx = %v, want %v (its work must take the pool path)",
-			e, errCannotMove)
+	if e, _ := moveErr.Load().(error); e == nil || !errors.Is(e, errWrongScope) {
+		t.Fatalf("moving with an empty lane's child ctx = %v, want %v (its work must run as child items)",
+			e, errWrongScope)
 	}
 	if peak, entries := g.snapshot(); entries != tasks || peak != 1 {
 		t.Fatalf("empty lane ran peak=%d entries=%d, want peak 1 and all %d tasks", peak, entries, tasks)

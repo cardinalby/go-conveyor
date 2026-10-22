@@ -36,8 +36,8 @@ export interface PoolBranch {
 }
 
 /** delayMs describes the lane's own entrance, always applied, exactly like the conveyor's own implicit start — a
- * child sleeps it out before moving on, whether or not `nodes` is empty (a lane with no interior nodes degrades to
- * a limit-1 pool — see Go's conveyor.Lane — so that sleep is its whole leaf work). */
+ * child sleeps it out before moving on, whether or not `nodes` is empty (a lane with no interior nodes runs each
+ * child in its entrance only — see Go's conveyor.Lane — so that sleep is its whole leaf work). */
 export interface LaneBranch {
   id: string;
   kind: "lane";

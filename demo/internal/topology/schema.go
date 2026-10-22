@@ -47,10 +47,10 @@ const (
 // a time (see conveyor.Lane). DelayMs is the branch's own entrance work, always applied: for a pool it is the
 // callback a scheduled task runs; for a lane it is the entrance's own simulated delay, exactly like the conveyor's
 // own implicit start — a child sleeps it out before moving on, whether or not the lane has any interior nodes to
-// move on to (an empty one is the "degrades to a limit-1 pool" case conveyor.Lane documents, so its whole leaf work
-// is that one sleep). TasksPerItem is shared (see conveyor.Branch.NewTasks): how many tasks/children one item
-// schedules on this branch. Nodes is the lane's own interior series (stage/fan-out, recursively) — always empty for
-// a pool, since a pool can never have nodes.
+// move on to (an empty one runs each child in its entrance only, so its whole leaf work is that one sleep).
+// TasksPerItem is shared (see conveyor.Branch.NewTasks): how many tasks/children one item schedules on this branch.
+// Nodes is the lane's own interior series (stage/fan-out, recursively) — always empty for a pool, since a pool can
+// never have nodes.
 type BranchSpec struct {
 	ID           string     `json:"id"`
 	Kind         BranchKind `json:"kind"`

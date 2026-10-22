@@ -224,14 +224,15 @@ func (f *fanOut) AddPool(opts ...NodeOption) Pool {
 
 func (f *fanOut) AddLane(opts ...NodeOption) Lane {
 	b := f.addBranch(opts)
+	b.lane = true
 	h := &laneHandle{b: b}
 	b.handle = h
 	return h
 }
 
-// addBranch builds a branch. It is the whole of both constructors: the kinds differ only in the handle handed back,
-// which is what decides whether nodes can be added to the series every branch gets. That series is what a freed slot
-// pumps, and what a child item travels if there is anything there to travel (see unit.branchSeries, run.startWork).
+// addBranch builds a branch. It is the whole of both constructors: the kinds differ only in branch.lane and the
+// handle handed back, which is what decides whether nodes can be added to the series every branch gets. That series
+// is what a freed slot pumps, and what a lane's child items travel (see unit.branchSeries, run.startWork).
 func (f *fanOut) addBranch(opts []NodeOption) *branch {
 	cfg := newNodeConfig(opts)
 	c := f.series.conveyor

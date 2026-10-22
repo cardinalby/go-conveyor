@@ -19,9 +19,9 @@ interface Props {
   entrySlotByItemKey: Map<string, string>;
 }
 
-/** A lane branch. With no interior nodes yet it behaves exactly like a pool pinned at concurrency 1 (see
- * conveyor.Lane) and looks like one — the same delay/tasks-per-item dials and fading task badges, minus the Limit
- * slider a pool has and a lane never can. Once it gains interior nodes (see NodeBox), its Tasks-per-item dial moves
+/** A lane branch. With no interior nodes yet it runs one child at a time, each finishing in the entrance (see
+ * conveyor.Lane), so it looks like a pool pinned at concurrency 1 — the same delay/tasks-per-item dials and fading
+ * task badges, minus the Limit slider a pool has and a lane never can. Once it gains interior nodes (see NodeBox), its Tasks-per-item dial moves
  * above an "Entrance" gate (see StartBox) — the lane's own implicit start, always present and never removable,
  * exactly like the conveyor's own "Read" one level up — connected to a row of its interior nodes: the lane's own
  * "sub-conveyor" the label describes it as. */

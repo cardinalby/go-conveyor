@@ -3,6 +3,7 @@ package conveyor
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 )
@@ -219,20 +220,33 @@ func TestLaneRetainAfterFirstMovePanics(t *testing.T) {
 	}
 }
 
-// TestLaneRetainWithoutNodesPanics: a lane with no interior nodes runs its tasks like a pool, with no child item,
-// so there is nothing to move on and Retain is refused.
-func TestLaneRetainWithoutNodesPanics(t *testing.T) {
+// TestLaneRetainWithoutNodes: a lane with no interior nodes still runs its work as child items, so a child may
+// retain the entrance like on any lane. Child 0 returns without joining its bgOp: the child completes only once the
+// bgOp returns, so the lane creates child 1 after it.
+func TestLaneRetainWithoutNodes(t *testing.T) {
 	c := New()
 	fo := c.AddFanOut(WithName("fo"))
 	lane := fo.AddLane(WithName("lane"))
 
+	returned := make(chan struct{})
+	rec := &recorder{}
 	var got error
 	err := runOnce(t, c, func(ctx context.Context) error {
 		if err := fo.MoveTo(ctx); err != nil {
 			return err
 		}
-		if err := fo.Schedule(ctx, lane.NewTask(func(cctx context.Context) error {
-			got = recoveredErr(func() { lane.RetainFor(cctx, func(context.Context) error { return nil }) })
+		if err := fo.Schedule(ctx, lane.NewTasks(2, func(cctx context.Context, i int) error {
+			rec.add("start-%d", i)
+			if i != 0 {
+				got = recoveredErr(func() { lane.Retain(cctx)() })
+				return nil
+			}
+			defer close(returned)
+			lane.RetainFor(cctx, func(context.Context) error {
+				<-returned
+				rec.add("bg-done")
+				return nil
+			})
 			return nil
 		})); err != nil {
 			return err
@@ -242,8 +256,13 @@ func TestLaneRetainWithoutNodesPanics(t *testing.T) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("run failed: %v", err)
 	}
-	if !errors.Is(got, errCannotMove) {
-		t.Fatalf("panic = %v, want %v", got, errCannotMove)
+	if got != nil {
+		t.Fatalf("Retain panicked: %v", got)
+	}
+	events := rec.all()
+	want := []string{"start-0", "bg-done", "start-1"}
+	if !slices.Equal(events, want) {
+		t.Fatalf("events = %v, want %v", events, want)
 	}
 }
 

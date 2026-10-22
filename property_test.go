@@ -31,7 +31,7 @@ var errPropBoom = errors.New("property boom")
 const (
 	injProc   = iota // the ItemProcessor returns it at a stage
 	injRetain        // a Stage.Retain bgOp returns it
-	injTask          // a task on a lane without interior nodes returns it
+	injTask          // a pool task returns it
 	injChild         // a child item on a lane with interior nodes returns it
 )
 

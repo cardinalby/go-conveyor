@@ -8,19 +8,19 @@ import (
 // This file holds the two kinds of branch a FanOut fans out to, and the one implementation behind both.
 //
 // A branch is where a fan-out's work runs. Both kinds own exactly one unit — the branch's own start gate — and both
-// are built with the same task constructors (the Branch interface). They differ in one thing: whether the work
-// can travel.
+// are built with the same task constructors (the Branch interface). They differ in one thing: whether the work runs
+// as child items.
 //
 //	kind                    interior nodes   what a slot means           capacity
 //	---------------------   --------------   -------------------------   -------------------------------------
 //	Pool (FanOut.AddPool)   never            a task running              SetLimit(n): n tasks at once
-//	Lane (FanOut.AddLane)   yes              a child not yet moved on    always 1 (like the conveyor's start)
+//	Lane (FanOut.AddLane)   any number       a child not yet moved on    always 1 (like the conveyor's start)
 //
-// The runtime needs to know nothing about the two kinds: it asks travels() — "does this branch have nodes?" — and
-// charges the slot to a fresh child item or to the scheduling item accordingly (see run.startWork). A Pool has no way
-// to add nodes, so its answer is fixed at build time. AddPool and AddLane build the same branch and differ only in the
-// handle they hand back (poolHandle, laneHandle), which exposes just the methods of its kind, so a type assertion to
-// the other kind fails. A Lane left without nodes simply behaves as the pool it is.
+// The runtime asks branch.lane and charges the slot to a fresh child item or to the scheduling item accordingly (see
+// run.startWork). AddPool and AddLane build the same branch, set lane accordingly and hand back a different handle
+// (poolHandle, laneHandle), which exposes just the methods of its kind, so a type assertion to the other kind fails.
+// A Lane left without nodes still runs its work as child items: each one runs and finishes in the entrance, like a
+// root item of a conveyor with no nodes.
 //
 // The constructors are spelled out in each interface rather than only inherited from Branch, so that every
 // method carries the wording of its own kind and gets its own godoc anchor.
@@ -81,12 +81,10 @@ type Pool interface {
 // returns. A child's context is canceled with the other tasks of its body, and a child that fails (its callback or
 // its own tasks) fails the body, like a pool task error (see FanOut).
 //
-// A lane with no interior nodes behaves as a Pool with limit 1.
-//
 // The lane's entrance is the starting stage of each child: the callback code before the child's first MoveTo runs
-// in it. Retain hands the entrance slot to background work, so the child moves on but the lane creates no next
-// child until that work returns. Only a child of this lane may call it; a lane with no interior nodes creates no
-// children, so its tasks cannot.
+// in it. A lane with no interior nodes is legal: each child runs and finishes in the entrance. Retain hands the
+// entrance slot to background work, so the child moves on but the lane creates no next child until that work
+// returns. Only a child of this lane may call it.
 type Lane interface {
 	Branch
 	RetainableStage
@@ -109,13 +107,15 @@ type Lane interface {
 	NewTasks(count int, fn func(ctx context.Context, index int) error) Task
 }
 
-// branch is the implementation behind both Pool and Lane: a series whose start gate is the branch's own unit. What
-// governs behaviour is whether the series ended up with nodes (travels()), not which constructor was called; the
-// kind only decides the public handle.
+// branch is the implementation behind both Pool and Lane: a series whose start gate is the branch's own unit. The
+// kind decides the public handle and whether the work runs as child items (lane).
 type branch struct {
 	*series // the branch's own interior series; series.start is the branch's unit. Always empty for a pool.
 
 	fanout *fanOut
+	// lane records that the branch was built by AddLane: its work runs as child items, even with no interior nodes.
+	// A pool's work runs as plain tasks charged to the scheduling item (see run.startWork).
+	lane   bool
 	handle Branch // the *poolHandle or *laneHandle handed out for this branch
 	name   string // optional user-given name (WithName); empty -> positional in String
 	no     int    // 1-based position among its fan-out's branches, for the positional name
@@ -129,12 +129,6 @@ func (b *branch) String() string {
 	}
 	return fmt.Sprintf("%s.%d", b.fanout, b.no)
 }
-
-// travels reports whether this branch's work runs as child items that may move — i.e. whether it has anywhere to go.
-// It is a property of the topology, which is frozen from the first Run on, so it is stable for the lifetime of a run.
-// A pool can never have nodes; a lane normally does, and one that was left without any answers false and so behaves
-// as a pool.
-func (b *branch) travels() bool { return len(b.nodes) > 0 }
 
 func (b *branch) NewTask(fn TaskFunc) Task {
 	if fn == nil {

@@ -23,11 +23,10 @@ on how many items are alive all follow from that.
 | Lane                   | 1 start unit (of the lane's series)  | a child item that has not moved on yet     |
 
 A **branch** is a `Pool` or a `Lane` — the two kinds of thing a fan-out fans out to. They share one implementation
-(`branch`) and one unit apiece; the only difference is whether the series that unit gates ever gets nodes. `AddPool`
-and `AddLane` are the *same* call, differing only in the interface handed back, and which one was used is not
-recorded: what governs behaviour is `branch.travels()` — "does this branch have nodes?" A `Pool` has no way to add
-any, so its answer is fixed at build time. A `Lane` left without nodes answers `false` too, and so behaves as the
-pool it is (legal, and pinned at concurrency 1 since `Lane` has no `SetLimit`).
+(`branch`) and one unit apiece; the only difference is whether the work runs as child items. `AddPool` and `AddLane`
+are the *same* call, differing only in `branch.lane` and the interface handed back. A `Lane` left without nodes is
+legal: its work still runs as child items, each one running and finishing in the entrance, like a root item of a
+conveyor with no nodes (and pinned at concurrency 1 since `Lane` has no `SetLimit`).
 
 A unit has two capacities:
 
@@ -394,9 +393,9 @@ The in-package `assignHook` observes every hand-out (a sync pull or a reservatio
 
 `startWork` decides where the slot is charged:
 
-- a **`Lane`** (`travels()` is true): a child item is created and holds the branch's start gate itself, giving it up on its
-  first move;
-- a **`Pool`** (`travels()` is false): the work cannot travel, so the slot is charged to the scheduling item for the duration,
+- a **`Lane`** (`branch.lane` is true): a child item is created and holds the branch's start gate itself, giving it up on its
+  first move (or at its completion, on a lane with no interior nodes);
+- a **`Pool`** (`branch.lane` is false): the work cannot travel, so the slot is charged to the scheduling item for the duration,
   and the callback gets a cached non-movable context (`withPoolWork` on the body's context, carrying its collection)
   whose use in a move or a `Wait` panics and which `Schedule` accepts.
 

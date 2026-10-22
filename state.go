@@ -38,13 +38,12 @@ type taskCollection struct {
 	sources []taskSource
 	srcIdx  int
 
-	// workCtx is the context handed to this collection's work when the lane has no interior nodes: the scheduling
-	// item's context, marked as non-movable. Built once and shared by every piece of work here, so non-travelling
-	// work costs no allocation per task.
+	// workCtx is the context handed to this collection's work on a pool: the scheduling item's context, marked as
+	// non-movable. Built once and shared by every piece of work here, so pool work costs no allocation per task.
 	workCtx context.Context
 }
 
-// nonMovableCtx returns (and caches) the context for work that cannot travel. Caller holds run.mu.
+// nonMovableCtx returns (and caches) the context for pool work, which cannot travel. Caller holds run.mu.
 func (col *taskCollection) nonMovableCtx() context.Context {
 	if col.workCtx == nil {
 		col.workCtx = withPoolWork(col.group.ctx, col)
@@ -67,13 +66,13 @@ func (col *taskCollection) trim() {
 	}
 }
 
-// grabbed is one piece of lane work that has been accounted for and is ready to run: the slot is taken, the task group
-// knows about it, and (on a lane with interior nodes) the child item exists and is linked.
+// grabbed is one piece of branch work that has been accounted for and is ready to run: the slot is taken, the task
+// group knows about it, and (on a lane) the child item exists and is linked.
 type grabbed struct {
 	col *taskCollection
 	fn  TaskFunc
-	// child is the child item running this work on a lane that has interior nodes, or nil when the lane has none —
-	// then the work cannot travel and its slot is charged to the scheduling item instead.
+	// child is the child item running this work on a lane, or nil on a pool — then the work cannot travel and its
+	// slot is charged to the scheduling item instead.
 	child *item
 }
 
@@ -115,9 +114,9 @@ func (r *run) newRootItem() *item {
 	return it
 }
 
-// newChildItem creates a child item for work on a lane that has interior nodes, occupying the lane's start gate,
-// and links it into the lane's scope. It inherits its parent's number, and its context derives from its body's: a
-// child owns no cancel of its own, its failure cancels the body (see run.itemFailed). Caller holds mu.
+// newChildItem creates a child item for work on a lane, occupying the lane's start gate, and links it into the lane's
+// scope. It inherits its parent's number, and its context derives from its body's: a child owns no cancel of its own,
+// its failure cancels the body (see run.itemFailed). Caller holds mu.
 func (r *run) newChildItem(col *taskCollection) *item {
 	l := col.branch
 	it := r.newItem(col.it.no, l.series.id)
@@ -647,10 +646,10 @@ func (r *run) freeUnit(it *item, u *unit) bool {
 // Like the other mutations it can unblock waiters, so the caller must broadcast. Caller holds mu.
 //
 // It sweeps every unit of the conveyor, not just its own scope's (as releaseBelow does), because an item can hold a
-// slot outside its scope: work on a lane without interior nodes cannot travel, so startWork charges its slot to the
-// scheduling item, which lives in the parent scope. By the time an item gets here completeItem has already waited for
-// all of its task groups, so those slots are gone — the wider sweep is a backstop that keeps the "no slot outlives
-// its item" invariant true of this function alone, rather than of the order its callers run in.
+// slot outside its scope: pool work cannot travel, so startWork charges its slot to the scheduling item, which lives
+// in the parent scope. By the time an item gets here completeItem has already waited for all of its task groups, so
+// those slots are gone — the wider sweep is a backstop that keeps the "no slot outlives its item" invariant true of
+// this function alone, rather than of the order its callers run in.
 func (r *run) finishItem(it *item) {
 	// A Retain hold never released ends here; its slot is freed below.
 	it.stageHolds = nil
@@ -814,13 +813,13 @@ func (r *run) grabNext(branchIdx int) (g grabbed, ok bool) {
 	}
 }
 
-// startWork accounts one pulled piece of work on the lane and registers it on the task group. Where the slot is charged
-// depends on the lane: work on a lane with interior nodes runs as a child item that holds the lane's start gate
-// itself (and gives it up on its first move); work on a lane without them cannot travel, so its slot is charged to
-// the scheduling item for the duration. Caller holds mu.
+// startWork accounts one pulled piece of work on the branch and registers it on the task group. Where the slot is
+// charged depends on the kind: work on a lane runs as a child item that holds the lane's start gate itself (and gives
+// it up on its first move, or holds it to the end if the lane has no interior nodes); pool work cannot travel, so its
+// slot is charged to the scheduling item for the duration. Caller holds mu.
 func (r *run) startWork(col *taskCollection, branchIdx int, fn TaskFunc) grabbed {
 	g := grabbed{col: col, fn: fn}
-	if col.branch.travels() {
+	if col.branch.lane {
 		g.child = r.newChildItem(col)
 	} else {
 		r.occupySlot(col.it, branchIdx)
@@ -866,8 +865,8 @@ func (r *run) branchWorker(branchIdx int, g grabbed) {
 }
 
 // runWork runs one piece of work to completion and accounts its outcome: a child item goes through the full item
-// completion (its own background work joined, its slots released, its outcome reported to the task group); work that
-// cannot travel frees its slot and reports to the task group directly. Not holding mu.
+// completion (its own background work joined, its slots released, its outcome reported to the task group); pool work
+// frees its slot and reports to the task group directly. Not holding mu.
 func (r *run) runWork(branchIdx int, g grabbed) {
 	if g.child != nil {
 		r.completeItem(g.child, g.fn(g.child.ctx))
