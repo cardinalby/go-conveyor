@@ -242,7 +242,7 @@ func (m *Manager) State() State {
 			Retaining:    []int64{},
 		}
 		if o, ok := occByUnit[u]; ok {
-			ns.InBody, ns.InQueue = o.InBody, o.InQueue
+			ns.InBody, ns.InQueue = expandOccupants(o.InBody), o.InQueue
 		}
 		reachableThroughBranch := built.Depth[id] > 0
 		if reachableThroughBranch {
@@ -533,4 +533,20 @@ func unitQueueSize(u conveyor.Unit) int {
 	default:
 		return 0
 	}
+}
+
+// expandOccupants lists each occupant once per unit of weight, which is what the web UI expects: one entry per slot.
+// Safe only because the demo passes no weights, so every occupant's weight is its number of tasks or entries there.
+// nil stays nil (see NodeState.InBody).
+func expandOccupants(occ []conveyor.Occupant) []int64 {
+	if len(occ) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(occ))
+	for _, o := range occ {
+		for k := 0; k < o.Weight; k++ {
+			out = append(out, o.Item)
+		}
+	}
+	return out
 }

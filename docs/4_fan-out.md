@@ -82,6 +82,39 @@ Use [Pool.NewTask](https://pkg.go.dev/github.com/cardinalby/go-conveyor#Pool.New
 to create tasks for a branch (a [Lane](https://pkg.go.dev/github.com/cardinalby/go-conveyor#Lane) has the
 same constructors). A `Task` is single-use; pass any number of them to one `Schedule` call.
 
+### Weighted tasks: a pool limit that is a budget
+
+By default every task takes 1 of its pool's limit. Pass
+[WithWeight](https://pkg.go.dev/github.com/cardinalby/go-conveyor#WithWeight) to `NewTask` or `NewTasks` to take
+more, and the limit becomes a budget. For example, a pool that uploads files and may hold 64 MB in memory at a time:
+
+```go
+upload := fanOut.AddPool().SetLimit(64) // 64 MB of files in flight at once
+
+// ...
+tasks := make([]conveyor.Task, len(files))
+for i, f := range files {
+    tasks[i] = upload.NewTask(func(ctx context.Context) error {
+        return uploadFile(ctx, f)
+    }, conveyor.WithWeight(max(1, f.SizeMB))) // 1 MB = 1 unit of the limit; a weight is at least 1
+}
+if err := fanOut.Schedule(ctx, tasks...); err != nil {
+    return err
+}
+```
+
+- `NewTasks(n, fn, WithWeight(w))` gives every one of its `n` callbacks the weight `w`. For different weights per
+  callback, create one `NewTask` per callback, as above.
+- A task starts when its weight fits in what is left of the limit. An **empty** pool runs a task heavier than its
+  limit, alone — a 100 MB file still uploads.
+- Order is unchanged: the queue head waits until it fits, and the work behind it waits too, also a younger item's
+  lighter task that would fit (see [Ordering details](#ordering-details)). When a heavy task ends, as many queued
+  tasks start as fit.
+- The fan-out's own limit can be weighted the same way, by passing `WithWeight` to `FanOut.MoveTo` (see
+  [Shared Stages](3_shared-stages.md#weighted-items)).
+- On a lane, the weight only applies at the lane's entrance, which admits one child at a time anyway; a child
+  passes `WithWeight` to its own `MoveTo` to weigh itself in the lane's stages (see [Lanes](5_lanes.md)).
+
 ## Errors
 
 A task error does not cancel the item. It fails the item's **body** at the fan-out (the tasks the item scheduled

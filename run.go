@@ -326,7 +326,7 @@ func (r *run) acquireItem(arrived bool) *item {
 		if r.stopCreating {
 			return nil
 		}
-		if r.unitHasFreeSlot(0) && r.hasItemsRoom() { // room at the start stage, and under the items cap -> create
+		if r.unitHasRoom(0, 1) && r.hasItemsRoom() { // room at the start stage, and under the items cap -> create
 			it := r.newRootItem()
 			if r.idle+r.spawning == 0 {
 				r.spawnWorker()

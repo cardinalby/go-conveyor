@@ -42,6 +42,43 @@ itemProcessor := func(ctx context.Context) error {
 Even if later (4, 5) items complete their work in **fetch** stage 
 faster than "item 3", order of entering to **write** is still guaranteed: 3, 4, 5, ...
 
+## Weighted items
+
+By default every item takes 1 of a stage's limit. Pass
+[WithWeight](https://pkg.go.dev/github.com/cardinalby/go-conveyor#WithWeight) to `MoveTo` (or `TryMoveTo`) to
+take more: the limit then counts a resource, not items. For example, items are batches of different sizes and the
+stage should hold at most 100 messages at a time:
+
+```go
+c := conveyor.New()
+enrich := c.AddStage().SetLimit(100) // at most 100 messages inside, however many batches that is
+write := c.AddStage()
+
+itemProcessor := func(ctx context.Context) error {
+    batch := readBatch() // 1..100 messages
+
+    if err := enrich.MoveTo(ctx, conveyor.WithWeight(len(batch))); err != nil {
+        return err
+    }
+    // ... enrich the batch; this item holds len(batch) of the 100 until it moves on
+
+    if err := write.MoveTo(ctx); err != nil { // weight 1 again
+        return err
+    }
+    // ...
+    return nil
+}
+```
+
+- An item waits until its weight fits in what is left of the limit. Items behind it wait with it (entry stays in
+  order), also when they would fit.
+- An **empty** stage admits an item heavier than its limit, alone. So a batch of 150 still gets through, and a
+  limit lowered at runtime cannot strand an item.
+- The waiting room ([SetQueueSize](2_queues.md)) counts items, not weight.
+- `TryMoveTo` with a weight enters only if that weight fits right now.
+- `Retain` / `RetainFor` keep the item's whole weight; it is freed all at once.
+- `Stats` reports `Occupied` and `Limit` in weight units (see [Observability](7_observability.md)).
+
 See also [Fan-out (scatter/gather)](4_fan-out.md) for running parallel branches of work within a shared stage,
 and [Conditional MoveTo](6_conditional-move-to.md) for entering a stage only if it's immediately free.
 

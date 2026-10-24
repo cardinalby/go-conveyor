@@ -50,14 +50,17 @@ type Stage interface {
 	// waiting room) has room and it is the item's turn. Leaving a fan-out joins the item's tasks there first and
 	// returns their TaskError, if any, without entering (see FanOut).
 	//
+	// The item takes 1 of the stage's limit, or WithWeight(w) of it: then it waits until w fits, or until the
+	// stage is empty, and the items behind wait with it. The weight is held until the item moves on.
+	//
 	// It returns ErrForeignContext, ErrStaleContext, or the item's cancellation cause — whether the cancellation is
 	// visible on ctx or only on the item's own context (see ItemProcessor). It panics on misuse: moving backward,
 	// re-entering an already-entered stage, or a handle from another conveyor or series.
-	MoveTo(ctx context.Context) error
+	MoveTo(ctx context.Context, opts ...MoveOption) error
 
-	// TryMoveTo is MoveTo without waiting: it enters the stage only if a slot is free right now, and reports
-	// whether it did. Use it to make a stage optional under load — skip it, or take a different path — instead of
-	// queueing.
+	// TryMoveTo is MoveTo without waiting: it enters the stage only if its weight (1, or WithWeight) fits right
+	// now, and reports whether it did. Use it to make a stage optional under load — skip it, or take a different
+	// path — instead of queueing.
 	//
 	// entered == false means nothing happened: the item stays where it is and the stage remains unentered, so it
 	// may be tried again or entered later with a blocking MoveTo. It bypasses the stage's waiting room
@@ -66,10 +69,11 @@ type Stage interface {
 	// A canceled item returns (false, its cancellation cause), whether the cancellation is visible on ctx or only on
 	// the item's own context. Leaving a fan-out whose tasks still run declines; if they have stopped, it joins them
 	// and returns (false, the TaskError) on a task error. It panics on the same misuse as MoveTo.
-	TryMoveTo(ctx context.Context) (entered bool, err error)
+	TryMoveTo(ctx context.Context, opts ...MoveOption) (entered bool, err error)
 
-	// SetLimit sets how many items may run this stage's code at once (default 1), and returns the stage for
-	// chaining. Item order through the stage is only guaranteed at limit 1. A limit below 1 panics.
+	// SetLimit sets the total weight of the items that may run this stage's code at once (default 1; an item weighs
+	// 1 unless its MoveTo passes WithWeight), and returns the stage for chaining. An empty stage admits an item
+	// heavier than the limit. Item order through the stage is only guaranteed at limit 1. A limit below 1 panics.
 	//
 	// Safe to call at any time, from any goroutine, including on a running conveyor; it never evicts items already
 	// admitted.
@@ -83,7 +87,7 @@ type Stage interface {
 	// waiting.
 	SetQueueSize(size int) Stage
 
-	// Limit returns how many items may run this stage's code at once.
+	// Limit returns the total weight of the items that may run this stage's code at once.
 	Limit() int
 
 	// QueueSize returns the size of this stage's waiting room, or 0 if it has none.
@@ -117,14 +121,15 @@ func (s *stage) String() string {
 func (s *stage) unit() *unit { return s.work }
 
 // MoveTo enters this stage (through its queue, if it has one). See the Stage interface for the full contract.
-func (s *stage) MoveTo(ctx context.Context) error {
+func (s *stage) MoveTo(ctx context.Context, opts ...MoveOption) error {
+	cfg := newMoveConfig(opts)
 	it, r, err := s.series.conveyor.actingItem(ctx, "move to", s.work, false)
 	if err != nil {
 		return fmt.Errorf("move to %s: %w", s, err)
 	}
 	defer r.mu.Unlock()
 	r.checkEnterOrder(it, s.work) // panics on backward / repeat entry (misuse)
-	if err := r.enterUnit(ctx, it, s.work, true); err != nil {
+	if err := r.enterUnit(ctx, it, s.work, true, cfg.weight); err != nil {
 		return fmt.Errorf("move to %s: %w", s, err)
 	}
 	return nil
@@ -132,14 +137,15 @@ func (s *stage) MoveTo(ctx context.Context) error {
 
 // TryMoveTo enters this stage only if that needs no waiting, and reports whether it did. See the Stage interface
 // for the full contract.
-func (s *stage) TryMoveTo(ctx context.Context) (bool, error) {
+func (s *stage) TryMoveTo(ctx context.Context, opts ...MoveOption) (bool, error) {
+	cfg := newMoveConfig(opts)
 	it, r, err := s.series.conveyor.actingItem(ctx, "try move to", s.work, true)
 	if err != nil {
 		return false, fmt.Errorf("try move to %s: %w", s, err)
 	}
 	defer r.mu.Unlock()
 	r.checkEnterOrder(it, s.work) // panics on backward / repeat entry (misuse)
-	return r.tryEnterUnit(it, s.work, true)
+	return r.tryEnterUnit(it, s.work, true, cfg.weight)
 }
 
 func (s *stage) SetLimit(limit int) Stage {

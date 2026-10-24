@@ -48,11 +48,15 @@ type taskSource interface {
 	pull() (fn TaskFunc, ok bool)
 	// exhausted reports whether the source has no more callbacks. It is known eagerly: right after the last pull.
 	exhausted() bool
+	// weight is how much of the branch's limit each callback takes (WithWeight; 1 by default). The scheduler reads it
+	// before pulling, so a pull never has to be undone.
+	weight() int
 }
 
-// sourceState carries the claim flag shared by every source implementation (see taskSource.claim).
+// sourceState carries the claim flag and the weight shared by every source implementation (see taskSource).
 type sourceState struct {
 	claimed bool
+	w       int
 }
 
 func (s *sourceState) claim() bool {
@@ -64,6 +68,8 @@ func (s *sourceState) claim() bool {
 }
 
 func (s *sourceState) isClaimed() bool { return s.claimed }
+
+func (s *sourceState) weight() int { return s.w }
 
 // singleSource emits exactly one callback (NewTask). It is released on pull so a consumed source pins
 // nothing.

@@ -5,12 +5,13 @@ import (
 	"sync/atomic"
 )
 
-// This file holds the single capacity primitive of the package — the unit — plus the naming and build-time
-// options shared by every node.
+// This file holds the single capacity primitive of the package — the unit — plus the options shared by every node:
+// naming at build time, and the weight an entry or a task takes.
 //
 // Everything the user builds is made of units. A unit is a counted set of slots; taking a slot is the only way
 // to be somewhere in the conveyor, and an item (or a task) always holds at least one slot from the moment it is
-// created until it finishes. That is the invariant the whole design rests on: no state without a token.
+// created until it finishes. That is the invariant the whole design rests on: no state without a token. An entry
+// takes its weight in slots (WithWeight; 1 by default), and gives all of them back at once.
 //
 //	node / thing built      units it owns                          what a slot means
 //	---------------------   ------------------------------------   -----------------------------------------
@@ -27,8 +28,9 @@ import (
 //
 // A unit has two capacities, and the difference between them is the whole of the waiting-room feature:
 //
-//	limit     — how many items may be *in* the node (running its code, or inside the fan-out)
-//	queueSize — how many more may wait in front of it, having already released the previous node
+//	limit     — how much weight may be *in* the node (running its code, or inside the fan-out); 1 per item or
+//	            task unless WithWeight says otherwise, and the unit admits a lone entry whatever its weight
+//	queueSize — how many more items may wait in front of it, having already released the previous node
 //
 // The waiting room is not a unit of its own: it is these queued slots, counted separately (run.queued) and held
 // at the node's reserved lower rank (see rank / queueRank). That is what makes queueSize a plain atomic dial an
@@ -62,8 +64,9 @@ type unit struct {
 	owner    unitOwner
 	kind     unitKind
 
-	// limit is the max number of slots of the node itself in use at once (always >= 1). It is atomic because
-	// SetLimit may change it from any goroutine while the run reads it; every read otherwise happens under run.mu.
+	// limit is the max total weight of the node itself in use at once (always >= 1; see unitHasRoom). It is atomic
+	// because SetLimit may change it from any goroutine while the run reads it; every read otherwise happens under
+	// run.mu.
 	limit atomic.Int64
 
 	// queueSize is how many items may wait in front of the node, on top of limit (0 = no waiting room). Atomic for
@@ -150,3 +153,64 @@ func WithName(name string) NodeOption { return nameOption(name) }
 type nameOption string
 
 func (o nameOption) applyToNodeCfg(c *nodeConfig) { c.name = string(o) }
+
+// TaskOption configures a task at creation (NewTask, NewTasks). WithWeight is the only one.
+type TaskOption interface {
+	applyToTaskCfg(*taskConfig)
+}
+
+type taskConfig struct {
+	weight int
+}
+
+func newTaskConfig(opts []TaskOption) taskConfig {
+	cfg := taskConfig{weight: 1}
+	for _, opt := range opts {
+		opt.applyToTaskCfg(&cfg)
+	}
+	return cfg
+}
+
+// MoveOption configures one MoveTo or TryMoveTo call. WithWeight is the only one.
+type MoveOption interface {
+	applyToMoveCfg(*moveConfig)
+}
+
+type moveConfig struct {
+	weight int
+}
+
+func newMoveConfig(opts []MoveOption) moveConfig {
+	cfg := moveConfig{weight: 1}
+	for _, opt := range opts {
+		opt.applyToMoveCfg(&cfg)
+	}
+	return cfg
+}
+
+// WeightOption is the option WithWeight returns: usable both as a TaskOption and as a MoveOption.
+type WeightOption interface {
+	TaskOption
+	MoveOption
+}
+
+// WithWeight makes a task, or an item entering a node, take w units of the node's limit instead of 1. A node admits
+// an entry when the entry's weight fits in what is left of the limit, or when the node is empty — so an entry
+// heavier than the limit still runs, alone. Use it when a limit counts a resource rather than items: a pool with
+// SetLimit(64) and tasks weighted by file size in MB, or a stage whose limit counts messages while each item is a
+// batch.
+//
+// As a TaskOption (NewTask, NewTasks) it weighs each task of the pool, or each child at the lane's entrance. As a
+// MoveOption (MoveTo, TryMoveTo) it weighs the item in the stage or fan-out it enters; the weight is held until the
+// item moves on, and a Retain, RetainFor or FanOut.Retain keeps all of it. A w below 1 panics.
+func WithWeight(w int) WeightOption {
+	if w < 1 {
+		panic(fmt.Errorf("WithWeight(%d): %w: want >= 1", w, errInvalidValue))
+	}
+	return weightOption(w)
+}
+
+type weightOption int
+
+func (o weightOption) applyToTaskCfg(c *taskConfig) { c.weight = int(o) }
+func (o weightOption) applyToMoveCfg(c *moveConfig) { c.weight = int(o) }

@@ -35,8 +35,9 @@ type FanOut interface {
 	// It panics if the conveyor is running or has already run.
 	AddLane(opts ...NodeOption) Lane
 
-	// MoveTo advances the item into this fan-out. It blocks until it is the item's turn and an item slot (SetLimit) is
-	// free. Pool capacity does not gate entry.
+	// MoveTo advances the item into this fan-out. It blocks until it is the item's turn and its weight fits the
+	// fan-out's limit: 1 by default, or WithWeight(w) — then it waits until w fits, or until the fan-out is empty,
+	// and the items behind wait with it. Pool capacity does not gate entry.
 	//
 	// Work prepared with Schedule before entering becomes the item's initial batch and may start before MoveTo
 	// returns. Otherwise the item enters with an empty body, and the first Schedule after entry is the initial batch.
@@ -52,17 +53,17 @@ type FanOut interface {
 	// It returns ErrForeignContext, ErrStaleContext, or the item's cancellation cause, whether the cancellation is
 	// visible on ctx or only on the item's own context (see ItemProcessor). It panics on misuse: moving backward,
 	// re-entering this node, or a node outside the item's own series.
-	MoveTo(ctx context.Context) error
+	MoveTo(ctx context.Context, opts ...MoveOption) error
 
-	// TryMoveTo is MoveTo without waiting: it enters the fan-out only if it can do so right now, and reports whether
-	// it did. It bypasses the waiting room and never jumps an item already waiting there. Busy pools do not make it
-	// decline; entering may keep the previous node's slot instead (see SetBackpressure).
+	// TryMoveTo is MoveTo without waiting: it enters the fan-out only if its weight (1, or WithWeight) fits right
+	// now, and reports whether it did. It bypasses the waiting room and never jumps an item already waiting there.
+	// Busy pools do not make it decline; entering may keep the previous node's slot instead (see SetBackpressure).
 	//
 	// When entered is false nothing happened: the item stays where it is, and work prepared with Schedule stays
 	// prepared for a later attempt or a MoveTo. A canceled item returns (false, its cancellation cause). Leaving a
 	// previous fan-out whose tasks still run declines; if they have stopped, it joins them and returns
 	// (false, the TaskError) on a task error. It panics on the same misuse as MoveTo.
-	TryMoveTo(ctx context.Context) (entered bool, err error)
+	TryMoveTo(ctx context.Context, opts ...MoveOption) (entered bool, err error)
 
 	// Schedule adds tasks to this item's work at this fan-out. It never blocks. Allowed callers:
 	//   - the ItemProcessor, inside this fan-out with an open body (not yet left, not retained), or before entering it
@@ -125,10 +126,11 @@ type FanOut interface {
 	// retained, or the body was closed by leaving).
 	Retain(ctx context.Context) TaskGroup
 
-	// SetLimit sets how many items may be inside this fan-out at once (default 1), and returns the fan-out for
-	// chaining. An item counts from entering until it moves into the next node or its waiting room; after Retain it
-	// counts until the retained work is done and the item has moved on. The limit does not let the item behind enter
-	// before this item's initial batch is known. A limit below 1 panics.
+	// SetLimit sets the total weight of the items that may be inside this fan-out at once (default 1; an item weighs
+	// 1 unless its MoveTo passes WithWeight), and returns the fan-out for chaining. An item counts from entering
+	// until it moves into the next node or its waiting room; after Retain it counts until the retained work is done
+	// and the item has moved on. An empty fan-out admits an item heavier than the limit. The limit does not let the
+	// item behind enter before this item's initial batch is known. A limit below 1 panics.
 	//
 	// Safe to call at any time, from any goroutine, including on a running conveyor.
 	SetLimit(limit int) FanOut
@@ -139,7 +141,7 @@ type FanOut interface {
 	// Safe to call at any time, from any goroutine, including on a running conveyor.
 	SetQueueSize(size int) FanOut
 
-	// Limit returns how many items may be inside this fan-out at once.
+	// Limit returns the total weight of the items that may be inside this fan-out at once.
 	Limit() int
 
 	// QueueSize returns the size of this fan-out's waiting room, or 0 if it has none.
@@ -246,7 +248,8 @@ func (f *fanOut) addBranch(opts []NodeOption) *branch {
 
 // MoveTo enters this fan-out (through its queue, if it has one) with an open body holding the work the item prepared,
 // if any. See the FanOut interface for the full contract.
-func (f *fanOut) MoveTo(ctx context.Context) error {
+func (f *fanOut) MoveTo(ctx context.Context, opts ...MoveOption) error {
+	cfg := newMoveConfig(opts)
 	it, r, err := f.series.conveyor.actingItem(ctx, "move to", f.node, false)
 	if err != nil {
 		return fmt.Errorf("move to %s: %w", f, err)
@@ -257,7 +260,7 @@ func (f *fanOut) MoveTo(ctx context.Context) error {
 	// until this item has — the activation of its prepared work (below, in the same lock hold), its first Schedule,
 	// its leave or its Retain publishes — so their work stays in item order. Admission publishes the waiting room's
 	// rank instead, so the item behind may step aside meanwhile.
-	if err := r.enterUnit(ctx, it, f.node, false); err != nil {
+	if err := r.enterUnit(ctx, it, f.node, false, cfg.weight); err != nil {
 		return fmt.Errorf("move to %s: %w", f, err)
 	}
 	r.activateDormant(it, r.newBody(it, f), f)
@@ -266,7 +269,8 @@ func (f *fanOut) MoveTo(ctx context.Context) error {
 
 // TryMoveTo enters this fan-out only if that needs no waiting, with an open body holding the prepared work if it did.
 // See the FanOut interface for the full contract.
-func (f *fanOut) TryMoveTo(ctx context.Context) (entered bool, err error) {
+func (f *fanOut) TryMoveTo(ctx context.Context, opts ...MoveOption) (entered bool, err error) {
+	cfg := newMoveConfig(opts)
 	it, r, err := f.series.conveyor.actingItem(ctx, "try move to", f.node, true)
 	if err != nil {
 		return false, fmt.Errorf("try move to %s: %w", f, err)
@@ -274,7 +278,7 @@ func (f *fanOut) TryMoveTo(ctx context.Context) (entered bool, err error) {
 	defer r.mu.Unlock()
 	r.checkEnterOrder(it, f.node) // panics on backward / repeat entry (misuse)
 	// publish == false for the same reason as in MoveTo: the door stays closed until this item schedules.
-	entered, err = r.tryEnterUnit(it, f.node, false)
+	entered, err = r.tryEnterUnit(it, f.node, false, cfg.weight)
 	if err != nil || !entered {
 		return false, err // declined: prepared work, if any, stays dormant and untouched
 	}

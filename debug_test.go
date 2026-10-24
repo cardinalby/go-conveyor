@@ -3,6 +3,7 @@ package conveyor
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 )
@@ -112,8 +113,8 @@ func TestDebugUnitOccupantsStartingStage(t *testing.T) {
 	<-sampled
 
 	e := occupantsOf(t, got, c.StartingStage())
-	if len(e.InBody) != 1 || e.InBody[0] != 1 {
-		t.Fatalf("start InBody = %v, want [1]", e.InBody)
+	if want := []Occupant{{Item: 1, Weight: 1}}; !slices.Equal(e.InBody, want) {
+		t.Fatalf("start InBody = %v, want %v", e.InBody, want)
 	}
 }
 
@@ -159,8 +160,8 @@ func TestDebugUnitOccupantsBodyAndQueueOrder(t *testing.T) {
 	<-sampled
 
 	e := occupantsOf(t, got, s2)
-	if len(e.InBody) != 1 || e.InBody[0] != 1 {
-		t.Fatalf("s2 InBody = %v, want [1]", e.InBody)
+	if want := []Occupant{{Item: 1, Weight: 1}}; !slices.Equal(e.InBody, want) {
+		t.Fatalf("s2 InBody = %v, want %v", e.InBody, want)
 	}
 	if len(e.InQueue) != 2 || e.InQueue[0] != 2 || e.InQueue[1] != 3 {
 		t.Fatalf("s2 InQueue = %v, want [2 3] in FIFO order", e.InQueue)
@@ -200,8 +201,8 @@ func TestDebugUnitOccupantsSharedStageOrder(t *testing.T) {
 	<-sampled
 
 	e := occupantsOf(t, got, s)
-	if len(e.InBody) != 3 || e.InBody[0] != 1 || e.InBody[1] != 2 || e.InBody[2] != 3 {
-		t.Fatalf("s InBody = %v, want [1 2 3]", e.InBody)
+	if want := []Occupant{{Item: 1, Weight: 1}, {Item: 2, Weight: 1}, {Item: 3, Weight: 1}}; !slices.Equal(e.InBody, want) {
+		t.Fatalf("s InBody = %v, want %v", e.InBody, want)
 	}
 }
 
@@ -247,8 +248,8 @@ func TestDebugUnitOccupantsPoolBodyAndQueue(t *testing.T) {
 	<-sampled
 
 	e := occupantsOf(t, got, pool)
-	if len(e.InBody) != 1 || e.InBody[0] != 1 {
-		t.Fatalf("pool InBody = %v, want [1]", e.InBody)
+	if want := []Occupant{{Item: 1, Weight: 1}}; !slices.Equal(e.InBody, want) {
+		t.Fatalf("pool InBody = %v, want %v", e.InBody, want)
 	}
 	if len(e.InQueue) != 2 || e.InQueue[0] != 2 || e.InQueue[1] != 3 {
 		t.Fatalf("pool InQueue = %v, want [2 3] in FIFO order", e.InQueue)

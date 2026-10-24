@@ -74,6 +74,9 @@ type grabbed struct {
 	// child is the child item running this work on a lane, or nil on a pool — then the work cannot travel and its
 	// slot is charged to the scheduling item instead.
 	child *item
+	// weight is what the work took of the branch's limit; runWork gives the same amount back (pool work only — a
+	// child's weight is released with the child).
+	weight int
 }
 
 // scopeList is the in-flight list of one scope, ordered by creation. It gives an O(1) ordering gate (each item
@@ -109,21 +112,21 @@ func (r *run) newRootItem() *item {
 	itemCtx, cancel := context.WithCancelCause(r.itemsCtx)
 	it.ctx = withItem(itemCtx, it)
 	it.cancel = cancel
-	r.inFlight.add(1)                       // InFlight counts the conveyor's own items, not the children of lane work
-	r.occupy(it, r.conveyor.units[0], true) // the start stage: rank 0 of the root scope
+	r.inFlight.add(1)                          // InFlight counts the conveyor's own items, not the children of lane work
+	r.occupy(it, r.conveyor.units[0], true, 1) // the start stage: rank 0 of the root scope
 	return it
 }
 
-// newChildItem creates a child item for work on a lane, occupying the lane's start gate, and links it into the lane's
-// scope. It inherits its parent's number, and its context derives from its body's: a child owns no cancel of its own,
-// its failure cancels the body (see run.itemFailed). Caller holds mu.
-func (r *run) newChildItem(col *taskCollection) *item {
+// newChildItem creates a child item for work on a lane, occupying the lane's start gate with the task's weight w, and
+// links it into the lane's scope. It inherits its parent's number, and its context derives from its body's: a child
+// owns no cancel of its own, its failure cancels the body (see run.itemFailed). Caller holds mu.
+func (r *run) newChildItem(col *taskCollection, w int) *item {
 	l := col.branch
 	it := r.newItem(col.it.no, l.series.id)
 	it.parentGroup = col.group
 	it.lane = l
 	it.ctx = withItem(col.group.ctx, it)
-	r.occupy(it, l.start, true) // the lane's start gate: rank 0 of the lane's scope
+	r.occupy(it, l.start, true, w) // the lane's start gate: rank 0 of the lane's scope
 	return it
 }
 
@@ -155,13 +158,13 @@ func (r *run) newItem(no int64, scope int) *item {
 
 // --- admission ---
 
-// canEnter reports whether it may enter unit u right now: both capacity (a free slot) and ordering (its binding
-// predecessor in the same scope has already published u's rank or beyond). It is the transient part of admission
-// (callers wait and re-check); the permanent order/re-entry misuse is caught separately (as a panic) by
+// canEnter reports whether it may enter unit u with weight w right now: both capacity (room for w) and ordering (its
+// binding predecessor in the same scope has already published u's rank or beyond). It is the transient part of
+// admission (callers wait and re-check); the permanent order/re-entry misuse is caught separately (as a panic) by
 // checkEnterOrder. Pool capacity is never part of it: a fan-out's backpressure mode decides what the item keeps
 // holding after entering (see upstreamHold), not whether it enters.
-func (r *run) canEnter(it *item, u *unit) bool {
-	if !r.unitHasFreeSlot(u.index) {
+func (r *run) canEnter(it *item, u *unit, w int) bool {
+	if !r.unitHasRoom(u.index, w) {
 		return false
 	}
 	if it.prev != nil && it.prev.maxRank < u.rank {
@@ -170,12 +173,15 @@ func (r *run) canEnter(it *item, u *unit) bool {
 	return true
 }
 
-// unitHasFreeSlot reports whether unit j has a free slot right now, reading the unit's current limit (which
-// SetLimit may change concurrently). Every limit is always >= 1, so a plain occupancy-vs-limit compare suffices.
+// unitHasRoom reports whether unit j has room for weight w right now: w fits in what is left of the unit's current
+// limit (which SetLimit may change concurrently), or the unit is empty — an entry heavier than the limit is admitted
+// alone, so a limit lowered under a queued weight cannot strand it. For w == 1 this is the plain occupancy < limit.
 // It is the single point where occupancy is compared against a limit, so a live SetLimit is observed uniformly by
 // every admission path (canEnter, pump, the lane worker's pull-next). Caller holds mu.
-func (r *run) unitHasFreeSlot(j int) bool {
-	return r.occupancy[j].val < int(r.conveyor.units[j].limit.Load())
+func (r *run) unitHasRoom(j, w int) bool {
+	occ := r.occupancy[j].val
+	// limit-occ, not occ+w: occ >= 0 and limit >= 1, so the difference cannot overflow where a sum could.
+	return occ == 0 || w <= int(r.conveyor.units[j].limit.Load())-occ
 }
 
 // hasItemsRoom reports whether the conveyor's items-in-flight cap (SetItemLimit) allows another root item to be
@@ -236,10 +242,11 @@ func (r *run) checkEnterOrder(it *item, target *unit) {
 // effect for that item at once, which is the same admission-only promise SetLimit makes (see setQueueSize).
 //
 // A move that fails while the item waits in the waiting room leaves it standing there with its queued slot; a retry
-// to the same node resumes waiting for the node from there, taking no second slot.
+// to the same node resumes waiting for the node from there, taking no second slot. The weight w is the call's: a
+// retry may bring another, and the one admitted is the one charged.
 //
 // Caller holds mu and has passed checkEnterOrder.
-func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish bool) error {
+func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish bool, w int) error {
 	// Leaving a fan-out means seeing its work finish: that work is the node's body. This precedes even the step into
 	// the target's waiting room, since stepping aside would release the fan-out's slot while its work still runs.
 	if err := r.joinPending(ctx, it); err != nil {
@@ -248,12 +255,12 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 	if it.queuedAt != target.index {
 		for {
 			if err := r.waitUntil(ctx, it, func() bool {
-				return r.canEnter(it, target) || r.canEnterQueue(it, target)
+				return r.canEnter(it, target, w) || r.canEnterQueue(it, target)
 			}); err != nil {
 				return err
 			}
-			if r.canEnter(it, target) {
-				r.takeUnit(it, target, publish)
+			if r.canEnter(it, target, w) {
+				r.takeUnit(it, target, publish, w)
 				return nil
 			}
 			if r.canEnterQueue(it, target) {
@@ -267,10 +274,10 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 			// rather than step into a room that has no space.
 		}
 	}
-	if err := r.waitUntil(ctx, it, func() bool { return r.canEnter(it, target) }); err != nil {
+	if err := r.waitUntil(ctx, it, func() bool { return r.canEnter(it, target, w) }); err != nil {
 		return err
 	}
-	r.takeUnit(it, target, publish)
+	r.takeUnit(it, target, publish, w)
 	return nil
 }
 
@@ -325,20 +332,20 @@ func (r *run) leaveQueue(it *item, j int) {
 // hold: a declined attempt must not leave the item inside with no body to add to.
 //
 // Caller holds mu and has passed checkEnterOrder.
-func (r *run) tryEnterUnit(it *item, target *unit, publish bool) (bool, error) {
-	if w := it.pending; w != nil && !w.idle() {
+func (r *run) tryEnterUnit(it *item, target *unit, publish bool, w int) (bool, error) {
+	if body := it.pending; body != nil && !body.idle() {
 		return false, nil
 	}
-	if !r.canEnter(it, target) {
+	if !r.canEnter(it, target, w) {
 		return false, nil
 	}
-	if w := it.pending; w != nil {
+	if body := it.pending; body != nil {
 		// Leaving an idle body costs no wait, and joins it: a failed body is reported, and the item stays.
-		if err := r.closeBody(it, w); err != nil {
+		if err := r.closeBody(it, body); err != nil {
 			return false, err
 		}
 	}
-	r.takeUnit(it, target, publish)
+	r.takeUnit(it, target, publish, w)
 	return true, nil
 }
 
@@ -383,11 +390,11 @@ func (r *run) closeBody(it *item, w *taskGroup) error {
 	return w.err
 }
 
-// takeUnit is the mutation half of a move: occupy u, release everything the item held behind it, wake the waiters
-// that may now proceed. Every entry path funnels through it once admissibility has been established (by waiting, in
-// enterUnit, or by a single check in tryEnterUnit). Caller holds mu.
-func (r *run) takeUnit(it *item, u *unit, publish bool) {
-	r.occupy(it, u, publish)
+// takeUnit is the mutation half of a move: occupy u with weight w, release everything the item held behind it, wake
+// the waiters that may now proceed. Every entry path funnels through it once admissibility has been established (by
+// waiting, in enterUnit, or by a single check in tryEnterUnit). Caller holds mu.
+func (r *run) takeUnit(it *item, u *unit, publish bool, w int) {
+	r.occupy(it, u, publish, w)
 	if u.holdsUpstream() {
 		// The release admission would do is deferred: the token stays with the item until its initial batch has made
 		// progress (see upstreamHold). Everything else the item may still hold behind it is released as usual.
@@ -397,11 +404,12 @@ func (r *run) takeUnit(it *item, u *unit, publish bool) {
 	r.cond.Broadcast()
 }
 
-// occupy takes one slot of unit u for it, records that u has been entered, and raises the item's high-water rank:
-// to u's rank if publish, else to the waiting room's (see enterUnit). Caller holds mu.
-func (r *run) occupy(it *item, u *unit, publish bool) {
-	r.addOcc(u.index, 1)
-	it.occupied[u.index]++
+// occupy takes w slots of unit u for it — the real weight, never clamped to the limit, so a later SetLimit raise
+// cannot overbook the unit — records that u has been entered, and raises the item's high-water rank: to u's rank if
+// publish, else to the waiting room's (see enterUnit). Caller holds mu.
+func (r *run) occupy(it *item, u *unit, publish bool, w int) {
+	r.addOcc(u.index, w)
+	it.occupied[u.index] += w
 	it.entered[u.index] = true
 	if u.rank > it.reachedRank {
 		it.reachedRank = u.rank
@@ -419,16 +427,16 @@ func (r *run) occupy(it *item, u *unit, publish bool) {
 // mutations funnel through here so the window is always accurate.
 func (r *run) addOcc(j, delta int) { r.occupancy[j].add(delta) }
 
-// occupySlot / releaseSlot take/return one slot of unit j for it without touching rank or entered — used for lane
+// occupySlot / releaseSlot take/return w slots of unit j for it without touching rank or entered — used for pool
 // slots held on behalf of a running task (caller holds mu).
-func (r *run) occupySlot(it *item, j int) {
-	r.addOcc(j, 1)
-	it.occupied[j]++
+func (r *run) occupySlot(it *item, j, w int) {
+	r.addOcc(j, w)
+	it.occupied[j] += w
 }
 
-func (r *run) releaseSlot(it *item, j int) {
-	r.addOcc(j, -1)
-	it.occupied[j]--
+func (r *run) releaseSlot(it *item, j, w int) {
+	r.addOcc(j, -w)
+	it.occupied[j] -= w
 }
 
 // --- release ---
@@ -773,14 +781,13 @@ func (r *run) dropCollection(branchIdx int, col *taskCollection, cause error) {
 	col.group.sourceExhausted()
 }
 
-// grabNext tries to fill one free slot of the lane from the head collection: the work is pulled inline (no user code)
-// and fully accounted, ready to run (ok == true). It reports false when there is nothing to start (no free slot or an
-// empty queue). Caller holds mu and must broadcast, as a pull can exhaust the head and settle its task group.
+// grabNext tries to start the next piece of work of the head collection on the branch: the work is pulled inline (no
+// user code) and fully accounted, ready to run (ok == true). It reports false when there is nothing to start (an
+// empty queue, or no room for the head's next weight — lighter work behind it waits too, so a free slot never goes to
+// a younger item's work). Caller holds mu and must broadcast, as a pull can exhaust the head and settle its task
+// group.
 func (r *run) grabNext(branchIdx int) (g grabbed, ok bool) {
 	for {
-		if !r.unitHasFreeSlot(branchIdx) {
-			return grabbed{}, false
-		}
 		col := r.head(branchIdx)
 		if col == nil {
 			return grabbed{}, false
@@ -795,6 +802,10 @@ func (r *run) grabNext(branchIdx int) (g grabbed, ok bool) {
 			r.dropCollection(branchIdx, col, cause)
 			continue
 		}
+		w := col.curSource().weight() // known before the pull, so a pull is never undone
+		if !r.unitHasRoom(branchIdx, w) {
+			return grabbed{}, false
+		}
 		if h := r.conveyor.assignHook; h != nil {
 			h(branchIdx, col, r.taskQueues[branchIdx]) // the slot is handed out here
 		}
@@ -804,22 +815,22 @@ func (r *run) grabNext(branchIdx int) (g grabbed, ok bool) {
 			r.settleCollection(branchIdx, col)
 			continue
 		}
-		g := r.startWork(col, branchIdx, fn)
+		g := r.startWork(col, branchIdx, fn, w)
 		r.settleCollection(branchIdx, col)
 		return g, true
 	}
 }
 
-// startWork accounts one pulled piece of work on the branch and registers it on the task group. Where the slot is
-// charged depends on the kind: work on a lane runs as a child item that holds the lane's start gate itself (and gives
-// it up on its first move, or holds it to the end if the lane has no interior nodes); pool work cannot travel, so its
-// slot is charged to the scheduling item for the duration. Caller holds mu.
-func (r *run) startWork(col *taskCollection, branchIdx int, fn TaskFunc) grabbed {
-	g := grabbed{col: col, fn: fn}
+// startWork accounts one pulled piece of work of weight w on the branch and registers it on the task group. Where
+// the weight is charged depends on the kind: work on a lane runs as a child item that holds the lane's start gate
+// itself (and gives it up on its first move, or holds it to the end if the lane has no interior nodes); pool work
+// cannot travel, so its weight is charged to the scheduling item for the duration. Caller holds mu.
+func (r *run) startWork(col *taskCollection, branchIdx int, fn TaskFunc, w int) grabbed {
+	g := grabbed{col: col, fn: fn, weight: w}
 	if col.branch.isLane() {
-		g.child = r.newChildItem(col)
+		g.child = r.newChildItem(col, w)
 	} else {
-		r.occupySlot(col.it, branchIdx)
+		r.occupySlot(col.it, branchIdx, w)
 	}
 	col.group.workStarted()
 	if col.hold != nil {
@@ -828,8 +839,8 @@ func (r *run) startWork(col *taskCollection, branchIdx int, fn TaskFunc) grabbed
 	return g
 }
 
-// pump starts as many queued pieces of work on the lane as free slots and queued work allow, spawning one worker
-// per started piece (caller holds mu and must broadcast).
+// pump starts as many queued pieces of work on the branch as room and queued work allow, spawning one worker per
+// started piece (caller holds mu and must broadcast).
 func (r *run) pump(branchIdx int) {
 	for {
 		g, ok := r.grabNext(branchIdx)
@@ -840,18 +851,21 @@ func (r *run) pump(branchIdx int) {
 	}
 }
 
-// branchWorker runs one piece of lane work, then keeps its slot busy with the next queued piece (possibly another
-// item's). Otherwise — nothing queued, or a limit lowered below the current occupancy — the slot is released and the
-// worker exits.
+// branchWorker runs one piece of branch work, then keeps going with the next queued piece (possibly another item's)
+// and pumps the rest: the room a heavy piece gave back may fit several light ones. Otherwise — nothing queued, the
+// head too heavy to fit, or a limit lowered below the current occupancy — the worker exits with its weight released.
 //
-// Release-on-completion is what makes an item that scheduled more work than a lane's capacity drain through its
-// own completions; the limit re-check on reuse (grabNext) is what makes a SetLimit decrease shrink the lane.
+// Release-on-completion is what makes an item that scheduled more work than a branch's capacity drain through its
+// own completions; the limit re-check on reuse (grabNext) is what makes a SetLimit decrease shrink the pool.
 func (r *run) branchWorker(branchIdx int, g grabbed) {
 	for {
 		r.runWork(branchIdx, g)
 
 		r.mu.Lock()
 		next, ok := r.grabNext(branchIdx)
+		if ok {
+			r.pump(branchIdx)
+		}
 		r.cond.Broadcast()
 		r.mu.Unlock()
 		if !ok {
@@ -876,7 +890,7 @@ func (r *run) runWork(branchIdx int, g grabbed) {
 	err := g.fn(ctx)
 
 	r.mu.Lock()
-	r.releaseSlot(g.col.it, branchIdx)
+	r.releaseSlot(g.col.it, branchIdx, g.weight)
 	g.col.group.workDone(err, g.col.branch.start)
 	r.cond.Broadcast()
 	r.mu.Unlock()

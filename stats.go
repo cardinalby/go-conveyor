@@ -48,11 +48,12 @@ func (w *windowedInt) snapshot() Gauge {
 // UnitStat is the per-node portion of Stats. Unit is the handle (a Stage, a FanOut, a Pool, a Lane, or
 // Conveyor.StartingStage) that produced it.
 //
-// Occupied and Limit describe the node itself. A slot counts while an item runs the node's code or has work outstanding
-// there, while Retain, RetainFor or FanOut.Retain keeps it after the item moved on, and while an item admitted to a
-// Balanced or Strict fan-out still keeps the previous node's slot (see FanOutBackpressure). So a node's occupancy may
-// include items that are already in the next node. Work prepared with Schedule before entering a fan-out is not counted
-// anywhere.
+// Occupied and Limit describe the node itself, in weight units: an item or a task counts 1, or its WithWeight. A
+// weight counts while an item runs the node's code or has work outstanding there, while Retain, RetainFor or
+// FanOut.Retain keeps it after the item moved on, and while an item admitted to a Balanced or Strict fan-out still
+// keeps the previous node's slot (see FanOutBackpressure). So a node's occupancy may include items that are already in
+// the next node, and may exceed Limit when an entry heavier than the limit was admitted alone. Work prepared with
+// Schedule before entering a fan-out is not counted anywhere.
 //
 // Queued describes what waits in front of the node: items in a waiting room (under Balanced or Strict, possibly an
 // item already admitted to the fan-out from that room), or, for a branch, the submissions whose tasks are not all
@@ -60,8 +61,8 @@ func (w *windowedInt) snapshot() Gauge {
 // never counted, and a branch's backlog is not bounded by its fan-out's limit.
 type UnitStat struct {
 	Unit     Unit
-	Occupied Gauge // slots of the node in use since the previous Stats read
-	Limit    int   // the node's capacity — the denominator for Occupied
+	Occupied Gauge // weight of the node in use since the previous Stats read
+	Limit    int   // the node's capacity, in the same units — the denominator for Occupied
 	Queued   Gauge // work waiting in front of the node since the previous Stats read
 }
 

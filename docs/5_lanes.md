@@ -100,6 +100,10 @@ child isn't created until the previous one has moved off the entrance.
 The parallelism comes from the **interior stages**, not the entrance — which is why `enrich` above carries the
 `SetLimit(6)`.
 
+`WithWeight` on a lane task sets the child's weight at the entrance only, where it changes nothing (one child at a
+time either way); it only shows in the lane's `Stats`. To weigh a child in the lane's stages, pass `WithWeight` to
+the child's own `MoveTo` (see [Shared Stages](3_shared-stages.md#weighted-items)).
+
 ## Order: every child takes a ticket
 
 When a piece of a lane's work is **pulled** off the lane's queue, a child is created and takes a numbered ticket.

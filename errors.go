@@ -229,7 +229,8 @@ var (
 	errNodeAlreadyEntered = errors.New("nodes are entered once per item")
 
 	// errInvalidValue is panicked with by the setters and constructors given a value outside their range: SetLimit
-	// below 1, SetQueueSize or SetItemLimit below 0, an unknown backpressure mode, NewTasks with a negative count.
+	// or WithWeight below 1, SetQueueSize or SetItemLimit below 0, an unknown backpressure mode, NewTasks with a
+	// negative count.
 	errInvalidValue = errors.New("value out of range")
 
 	// errNilTaskFunc flags a nil callback. The constructors (NewTask, NewTasks), RetainFor and Defer panic with it.

@@ -43,6 +43,12 @@ The reason is that there are different units of work:
 - **Stage**: a single item (created at the "read" stage), e.g. a batch of messages
 - **Lane**/**Pool**: a single task (like a message inside the batch)
 
+Both count 1 per unit of work by default. To make a limit count something else — messages while items are batches,
+megabytes while tasks are files — give the item or the task a weight with `WithWeight`
+(see [Shared Stages](3_shared-stages.md#weighted-items) and
+[Fan-out](4_fan-out.md#weighted-tasks-a-pool-limit-that-is-a-budget)). To process the messages of a batch in parallel,
+split the batch into tasks on a pool or a lane.
+
 ## Q3. Backpressure
 
 How can I implement a smarter back-pressure strategy?

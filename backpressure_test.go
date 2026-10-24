@@ -11,11 +11,17 @@ import (
 	"time"
 )
 
-// inBodyOf reports the item numbers holding a slot in u right now, sorted, for assertions on who is where.
+// inBodyOf reports the item numbers holding a slot in u right now, once per unit of weight, sorted, for assertions
+// on who is where.
 func inBodyOf(c Conveyor, u Unit) []int64 {
 	for _, occ := range c.DebugUnitOccupants() {
 		if occ.Unit == u {
-			out := slices.Clone(occ.InBody)
+			var out []int64
+			for _, o := range occ.InBody {
+				for k := 0; k < o.Weight; k++ {
+					out = append(out, o.Item)
+				}
+			}
 			slices.Sort(out)
 			return out
 		}

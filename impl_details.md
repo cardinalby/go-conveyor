@@ -30,8 +30,18 @@ conveyor with no nodes (and pinned at concurrency 1 since `Lane` has no `SetLimi
 
 A unit has two capacities:
 
-- `limit` — how many items may be *in* the node (running its code, or inside the fan-out);
-- `queueSize` — how many more may wait in front of it, having already released the previous node.
+- `limit` — how much weight may be *in* the node (running its code, or inside the fan-out);
+- `queueSize` — how many more items may wait in front of it, having already released the previous node.
+
+**Weight.** An entry takes `w` slots at once, not one: `WithWeight` on a `MoveTo` / `TryMoveTo` call (the item's
+weight in that node) or on a task constructor (each callback's weight on its branch; stored on the `taskSource`, so
+the scheduler knows it before pulling). The default is 1 everywhere, and the start gates (the conveyor's, a lane's)
+always take 1 per item or child. Occupancy stores the **real** weight, never `min(w, limit)`: with a clamp, a later
+`SetLimit` raise would let other entries overbook the node. All `w` slots are freed together (`freeUnit` frees the
+whole count; pool work gives back the `grabbed.weight` it took), so every place that reads `item.occupied[k]` as a
+flag (`> 0`: "the item holds this unit") stays correct, `UnitStat.Occupied` simply counts in weight units, and
+`DebugUnitOccupants.InBody` reports one `Occupant` per holding item with that aggregate (never one entry per unit
+of weight: with a byte budget that would be millions of entries built under `run.mu`).
 
 The waiting room is **not** a unit of its own: it is queued slots counted separately (`run.queued`) and held at the
 node's reserved lower rank. That is what makes `queueSize` a plain atomic dial no item's journey depends on the
@@ -162,12 +172,28 @@ Three checks, deliberately separate:
 
 - **`checkEnterOrder`** — permanent misuse, panics: moving backward (`target.rank < it.reachedRank`) or re-entering
   a node (`it.entered[target.index]`). Compared against the node's own rank, never its waiting room's.
-- **`canEnter`** — transient: a free slot (`unitHasFreeSlot`) **and** ordering
+- **`canEnter`** — transient: room for the entry's weight (`unitHasRoom`) **and** ordering
   (`it.prev == nil || it.prev.maxRank >= u.rank`). Pool capacity is never part of it: a fan-out's backpressure mode
   decides what the item keeps holding after entering (§6), not whether it enters, so the item limit bounds the items
   inside under every mode.
 - **`canEnterQueue`** — the same two questions asked of the waiting room: room in `queued[]` versus `queueSize`,
   and `it.prev.maxRank >= u.queueRank()`.
+
+**One admission rule everywhere** (`unitHasRoom(j, w)`): a unit has room for weight `w` when
+`occ == 0 || w <= limit - occ` (the difference rather than `occ + w <= limit`: `occ >= 0` and `limit >= 1`, so it
+cannot overflow, while the sum wraps for a weight near `math.MaxInt` and would admit on top of it). For `w == 1`
+that is exactly `occ < limit`. The `occ == 0` clause is what admits an
+entry heavier than the limit, alone: without it a weight above the limit could never start, and — the case that
+matters even when nobody uses weights above limits on purpose — a `SetLimit` lowered under a queued weight would
+strand it forever. The start stage always passes 1 (`acquireItem`); a lane child is admitted through `grabNext`
+with its task's weight, and with the entrance's limit of 1 the rule reduces to "empty" for any weight, which is
+what it always was.
+
+A weighted `enterUnit` waits with `canEnter(it, target, w) || canEnterQueue(it, target)`: the waiting room counts
+**items** (a waiting item uses none of the node's resource), so stepping aside never depends on `w`. The weight is
+the call's: a retry from the waiting room may bring another, and the one that is finally admitted is the one
+charged (`takeUnit(it, u, publish, w)` → `occupy`). `tryEnterUnit` asks `canEnter` with `w` once, so a non-waiting
+entry with a weight enters only if that weight fits right now.
 
 `enterUnit` is the blocking move:
 
@@ -315,7 +341,10 @@ which the older item opens by passing (§14).
 A `Task` is `{branch, src}`. A `taskSource` is a **lazy, stateful, single-use** producer of callbacks; `claim()` is
 what detects a `Task` submitted twice. There are two sources, `singleSource` (`NewTask`) and `countSource`
 (`NewTasks`). `pull` runs no user code, so the scheduler calls it under `run.mu`, which keeps the atomic slot reuse
-of the branch workers. A source holds nothing but its own state, so dropped work needs no release step.
+of the branch workers. A source holds nothing but its own state, so dropped work needs no release step. The weight
+(`WithWeight`, default 1) lives on `sourceState` and is the same for every callback of the source — which is what
+keeps `countSource` O(1) in memory; a per-element weight is one `NewTask` per element. `weight()` is read before
+`pull()`, so the room check never has to undo a pull.
 
 ### Bodies and scheduling
 
@@ -385,22 +414,39 @@ item with rounds or spawns may have several collections queued on one branch.
 
 ### Running
 
-`pump` starts as many pieces as free slots and queued work allow, spawning one `branchWorker` per piece. `grabNext`
-fills one slot from the head collection: the work is pulled inline and fully accounted, or there is nothing to start.
-If the head collection's task group context is canceled (the item is canceled, or the body has failed), `grabNext`
-drops the collection (`dropCollection`) and retries with the next one, so the branch serves the next item at once.
-The in-package `assignHook` observes every hand-out (a sync pull or a reservation) for the property tests.
+`pump` starts as many pieces as room and queued work allow, spawning one `branchWorker` per piece. `grabNext` starts
+the next piece of the head collection: it reads the head source's weight, asks `unitHasRoom` for it, then pulls the
+work inline and accounts it fully — or there is nothing to start. If the head collection's task group context is
+canceled (the item is canceled, or the body has failed), `grabNext` drops the collection (`dropCollection`) and
+retries with the next one, so the branch serves the next item at once. The in-package `assignHook` observes every
+hand-out (a sync pull or a reservation) for the property tests.
 
-`startWork` decides where the slot is charged:
+**Strict FIFO at the head.** When the head's next piece does not fit, `grabNext` stops: lighter work behind it —
+of the same item or a younger one — waits too, with no skip-ahead. That keeps the promise "a free slot never goes
+to a younger item's work while an older item has work queued" true with weights, at the cost of idle capacity
+while a heavy head waits. The room check comes after the cancellation drop, so a canceled head is dropped rather
+than waited for — but only at the next hand-out attempt on that branch (a completion there, a `SetLimit`, a
+`Schedule`): nothing pumps a branch on a cancellation alone. Liveness holds either way (a head that does not fit
+means occupancy > 0, so a completion is coming), but lighter work behind a canceled head may wait in partial room
+until then.
 
-- a **`Lane`** (`branch.isLane()`): a child item is created and holds the branch's start gate itself, giving it up on its
-  first move (or at its completion, on a lane with no interior nodes);
-- a **`Pool`** (otherwise): the work cannot travel, so the slot is charged to the scheduling item for the duration,
-  and the callback gets a cached non-movable context (`withPoolWork` on the body's context, carrying its collection)
-  whose use in a move or a `Wait` panics and which `Schedule` accepts.
+`startWork` decides where the weight is charged:
 
-`branchWorker` runs its piece, then keeps the slot busy with the next queued piece — possibly another item's — and
-exits only when nothing is pullable or the limit has been lowered below the current occupancy.
+- a **`Lane`** (`branch.isLane()`): a child item is created and holds the branch's start gate itself with the task's
+  weight, giving it up on its first move (or at its completion, on a lane with no interior nodes). The entrance's
+  limit is 1, so the weight never changes admission there (any weight is admitted alone, as every child already is);
+  it is stored so `Stats` shows it, and it does **not** carry into the child's own `MoveTo` calls — the child weighs
+  itself in the interior nodes with its own `WithWeight`;
+- a **`Pool`** (otherwise): the work cannot travel, so the weight is charged to the scheduling item for the duration
+  (`occupySlot`; `grabbed.weight` is what `runWork` gives back), and the callback gets a cached non-movable context
+  (`withPoolWork` on the body's context, carrying its collection) whose use in a move or a `Wait` panics and which
+  `Schedule` accepts.
+
+`branchWorker` runs its piece, then keeps going with the next queued piece — possibly another item's — and, having
+grabbed one, `pump`s the branch: the room a heavy piece gave back may fit several light ones, and a worker that only
+took one for itself would leave the rest queued until the next completion. It exits when nothing is pullable, the
+head does not fit, or the limit has been lowered below the current occupancy. Every other path that frees weight on
+a branch goes through `freeUnit`, which pumps a branch's start gate itself.
 **Release-on-completion** is what makes an item that scheduled more work than a branch's capacity drain through its
 own completions; the **limit re-check on reuse** is what makes a `SetLimit` decrease actually shrink the pool.
 
@@ -669,9 +715,10 @@ from any goroutine at any time, and both are **admission-only, never preemptive*
   already running keeps its slot and finishes normally. A growing tree keeps its running tasks and drains through
   completions.
 
-`unitHasFreeSlot` is the single place occupancy is compared against a limit, so a live change is observed uniformly
-by `canEnter`, `pump` and the branch worker's pull-next. A limit below 1 or a negative queue size panics before the
-store.
+`unitHasRoom` is the single place occupancy is compared against a limit, so a live change is observed uniformly by
+`canEnter`, `pump` and the branch worker's pull-next. Because occupancy stores real weights (§1), a raise never
+overbooks a node that holds an entry heavier than the old limit, and because an empty node admits any weight (§5), a
+lower never strands a queued one. A limit below 1 or a negative queue size panics before the store.
 
 `SetBackpressure` is the third dial, on a fan-out's node unit (`unit.backpressure`), and follows the same shape
 (`setBackpressure` → `storeDial`: store under the live run's `mu`, broadcast). All three dials are stored under `mu`
@@ -712,10 +759,11 @@ Break any of these and the model stops holding:
    gate correct. Publish only under `mu`, and never let a later item advance past an earlier one. A fan-out
    admission publishes the waiting room's rank; the waiting room behind it published the same rank. Equal is allowed.
 3. **Admission is atomic.** Hold `mu` continuously from the `canEnter` check through the `occupy` mutation.
-4. **One slot per piece of work, released on completion.** A running task holds one slot and waits for nothing; a
-   queued task holds nothing. This is what makes the design deadlock-free (see §14). The item is the only multi-token
-   holder: under `Balanced` / `Strict` it keeps the previous node's token while queued work of its own waits for a
-   branch slot, and what it waits for is freed by running tasks or lane children, never by another waiter.
+4. **One grant per piece of work, released on completion.** A running task holds its weight in slots (1 by default)
+   and waits for nothing; a queued task holds nothing. This is what makes the design deadlock-free (see §14). The
+   item is the only multi-token holder: under `Balanced` / `Strict` it keeps the previous node's token while queued
+   work of its own waits for a branch slot, and what it waits for is freed by running tasks or lane children, never
+   by another waiter.
 5. **Per-branch order by item age.** A collection is inserted at its item's place — behind the queued work of the
    same item and of older ones, ahead of younger ones — and work is pulled from the head collection only. A fan-out
    publishes its rank at the item's initial batch (prepared work at admission, else the first `Schedule`, or leave,
@@ -746,8 +794,11 @@ second; item 2 wants `B` (ordering-gated behind item 1), item 1 wants a *second*
 Modeling "I need K slots here" as K independent pieces of work, each grabbing **one** slot, running, and
 **releasing on return**, splits hold-and-wait across two different entities: a running task holds one slot and
 waits for nothing; a queued task holds nothing. No single entity ever holds-and-waits, so there is no cycle, even
-with a branch's capacity fully shared across items. Claiming an item's tasks before queueing them — in `addToBody`,
-under one lock hold — is the other half: the work reaches the branches atomically, in item order.
+with a branch's capacity fully shared across items. A weighted task changes none of this: it takes its `w` slots
+in one grant at the moment it starts (never incrementally, so it never holds some and waits for the rest), and an
+empty node admits any weight, so the head of a queue always starts eventually. Claiming an item's tasks before
+queueing them — in `addToBody`, under one lock hold — is the other half: the work reaches the branches atomically,
+in item order.
 
 Growth adds no new kind of wait. A spawn is a non-blocking enqueue from a running holder; a task that wants the
 result of spawned work must express the join as a continuation (the last sibling schedules the merge), because `Wait`

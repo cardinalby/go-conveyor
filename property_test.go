@@ -49,23 +49,25 @@ func (inj propInjection) String() string {
 	return fmt.Sprintf("%s at item %d, node %d, lane %d", kinds[inj.kind], inj.item, inj.node, inj.lane)
 }
 
-// propGauge tracks the live occupancy of one instrumented unit against the limit it was declared with. Every
-// instrumented region lies strictly inside the window in which its unit's slot is held, so the peak can never
-// legitimately exceed the limit.
+// propGauge tracks the live occupancy of one instrumented unit, in weight units, against the limit it was declared
+// with. Every instrumented region lies strictly inside the window in which its unit's slots are held. A lone entry may
+// legitimately exceed the limit (an empty unit admits any weight), so the bound is: with two or more entries inside,
+// their weights never sum above the limit.
 // Its limit is a CEILING rather than a constant, because a scenario may resize the unit while items are inside it
 // (see propJitter). A raise is recorded here before it is applied to the conveyor, so the ceiling is never lower than
-// what the conveyor is currently willing to admit, and "peak <= ceiling" stays a real bound: over-admission beyond
-// anything ever configured still fails.
+// what the conveyor is currently willing to admit, and the bound stays real: over-admission beyond anything ever
+// configured still fails.
 type propGauge struct {
 	name string
 
-	mu    sync.Mutex
-	limit int
-	cur   int
-	peak  int
+	mu         sync.Mutex
+	limit      int
+	cur        int // sum of the weights inside
+	entries    int // how many are inside
+	violations int // enters that left two or more entries inside with a sum above the ceiling
 }
 
-// raiseCeiling records a new configured limit. Only raises matter: a lower is admission-only, so the peak already
+// raiseCeiling records a new configured limit. Only raises matter: a lower is admission-only, so the occupancy already
 // reached under the higher limit remains legitimate.
 func (p *propGauge) raiseCeiling(limit int) {
 	p.mu.Lock()
@@ -75,25 +77,44 @@ func (p *propGauge) raiseCeiling(limit int) {
 	}
 }
 
-func (p *propGauge) enter() {
+func (p *propGauge) enter(w int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.cur++
-	if p.cur > p.peak {
-		p.peak = p.cur
+	p.entries++
+	p.cur += w
+	if p.entries >= 2 && p.cur > p.limit {
+		p.violations++
 	}
 }
 
-func (p *propGauge) leave() {
+func (p *propGauge) leave(w int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.cur--
+	p.entries--
+	p.cur -= w
 }
 
-func (p *propGauge) snapshot() (cur, peak, ceiling int) {
+func (p *propGauge) snapshot() (cur, entries, violations, ceiling int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.cur, p.peak, p.limit
+	return p.cur, p.entries, p.violations, p.limit
+}
+
+// propWeight draws an entry's weight: usually 1, sometimes 2 or 3, rarely 4 — above every limit a node is built
+// with, so a lone heavy entry is exercised too.
+func propWeight(rnd *rand.Rand) int {
+	if rnd.Intn(3) != 0 {
+		return 1
+	}
+	return 1 + rnd.Intn(4)
+}
+
+// weightOpts is the MoveOption list for weight w: none for the default, so the plain path stays exercised.
+func weightOpts(w int) []MoveOption {
+	if w == 1 {
+		return nil
+	}
+	return []MoveOption{WithWeight(w)}
 }
 
 // propStage is a stage plus the gauge watching its inline region.
@@ -190,24 +211,24 @@ func (top *propTopology) captureRun() {
 
 // mover is what Stage and FanOut share for entering: the property processor tries some moves first (see moveTo).
 type mover interface {
-	MoveTo(ctx context.Context) error
-	TryMoveTo(ctx context.Context) (entered bool, err error)
+	MoveTo(ctx context.Context, opts ...MoveOption) error
+	TryMoveTo(ctx context.Context, opts ...MoveOption) (entered bool, err error)
 }
 
-// moveTo enters m, sometimes trying first, then waits for the listed task groups. A declined TryMoveTo — the item's
-// body is still busy, or the target has no room — must leave the item exactly where it was, so the MoveTo that
-// follows still works.
-func moveTo(ctx context.Context, m mover, try bool, groups []TaskGroup) error {
+// moveTo enters m with weight w, sometimes trying first, then waits for the listed task groups. A declined TryMoveTo
+// — the item's body is still busy, or the target has no room for w — must leave the item exactly where it was, so the
+// MoveTo that follows still works.
+func moveTo(ctx context.Context, m mover, try bool, w int, groups []TaskGroup) error {
 	entered := false
 	if try {
 		var err error
-		entered, err = m.TryMoveTo(ctx)
+		entered, err = m.TryMoveTo(ctx, weightOpts(w)...)
 		if err != nil {
 			return err
 		}
 	}
 	if !entered {
-		if err := m.MoveTo(ctx); err != nil {
+		if err := m.MoveTo(ctx, weightOpts(w)...); err != nil {
 			return err
 		}
 	}
@@ -356,13 +377,14 @@ func (top *propTopology) process(ctx context.Context, no int64, inj *propInjecti
 		}
 
 		try := inj == nil && rnd.Intn(4) == 0
+		w := propWeight(rnd)
 
 		if nd.stage != nil {
-			if err := moveTo(ctx, nd.stage.st, try, groups); err != nil {
+			if err := moveTo(ctx, nd.stage.st, try, w, groups); err != nil {
 				return err
 			}
-			// The instrumented region lies between two moves, so it is strictly inside the stage's slot.
-			nd.stage.g.enter()
+			// The instrumented region lies between two moves, so it is strictly inside the stage's slots.
+			nd.stage.g.enter(w)
 			spin()
 			injectRetain := failing && inj.kind == injRetain && inj.node == i
 			if injectRetain || rnd.Intn(4) == 0 {
@@ -375,13 +397,13 @@ func (top *propTopology) process(ctx context.Context, no int64, inj *propInjecti
 					return nil
 				}))
 			}
-			nd.stage.g.leave()
+			nd.stage.g.leave(w)
 			if failing && inj.kind == injProc && inj.node == i {
 				return errPropBoom
 			}
 		} else {
 			fo := nd.fanOut.fo
-			if err := moveTo(ctx, fo, try, groups); err != nil {
+			if err := moveTo(ctx, fo, try, w, groups); err != nil {
 				return err
 			}
 			// The failing item takes the plain shape, so its failure is always scheduled. Otherwise the body is either
@@ -411,12 +433,13 @@ func (top *propTopology) process(ctx context.Context, no int64, inj *propInjecti
 		}
 	}
 
-	if err := moveTo(ctx, top.commit, inj == nil && rnd.Intn(4) == 0, pending); err != nil {
+	// Commit keeps weight 1: at its limit of 1 any weight runs alone, and the ORDER invariant is asserted there.
+	if err := moveTo(ctx, top.commit, inj == nil && rnd.Intn(4) == 0, 1, pending); err != nil {
 		return err
 	}
-	top.commitG.enter()
+	top.commitG.enter(1)
 	spin()
-	top.commitG.leave()
+	top.commitG.leave(1)
 	top.commitOrder.add(no)
 	return nil
 }
@@ -437,33 +460,36 @@ func (top *propTopology) fanOutTasks(
 			continue
 		}
 		top.scheduled.Add(int64(n))
-		tasks = append(tasks, top.laneTasks(pl, rnd.Intn(2), n, inject)...)
+		tasks = append(tasks, top.laneTasks(pl, rnd, rnd.Intn(2), n, inject)...)
 	}
 	return tasks
 }
 
-// laneTasks wraps n pieces of a lane's work in one of the two source kinds: one NewTasks, or n NewTask calls. Both
-// produce exactly n callbacks when the item is allowed to finish, so the COMPLETION invariant (scheduled == ran) is
-// the same whichever is drawn.
-func (top *propTopology) laneTasks(pl *propLane, kind, n int, inject bool) []Task {
-	work := top.laneWork(pl, inject, 0)
+// laneTasks wraps n pieces of a lane's work in one of the two source kinds: one NewTasks (one weight for all), or n
+// NewTask calls (a weight each). Both produce exactly n callbacks when the item is allowed to finish, so the COMPLETION
+// invariant (scheduled == ran) is the same whichever is drawn.
+func (top *propTopology) laneTasks(pl *propLane, rnd *rand.Rand, kind, n int, inject bool) []Task {
 	if kind == 0 {
-		return []Task{pl.branch.NewTasks(n, work)}
+		w := propWeight(rnd)
+		return []Task{pl.branch.NewTasks(n, top.laneWork(pl, inject, 0, w), WithWeight(w))}
 	}
 	tasks := make([]Task, n)
 	for i := range tasks {
-		tasks[i] = pl.branch.NewTask(func(cctx context.Context) error { return work(cctx, i) })
+		w := propWeight(rnd)
+		work := top.laneWork(pl, inject, 0, w)
+		tasks[i] = pl.branch.NewTask(func(cctx context.Context) error { return work(cctx, i) }, WithWeight(w))
 	}
 	return tasks
 }
 
-// laneWork is one piece of a branch's work at the given spawn depth. On a pool it just runs; on a lane it is a child
-// item that travels the lane's interior fan-out and stages. Either way it may spawn follow-ups before it returns.
-func (top *propTopology) laneWork(pl *propLane, inject bool, depth int) func(context.Context, int) error {
+// laneWork is one piece of a branch's work of weight w at the given spawn depth. On a pool it just runs; on a lane it
+// is a child item that travels the lane's interior fan-out and stages, with weights of its own there (the task's
+// weight stays at the entrance). Either way it may spawn follow-ups before it returns.
+func (top *propTopology) laneWork(pl *propLane, inject bool, depth, w int) func(context.Context, int) error {
 	return func(cctx context.Context, i int) error {
-		pl.g.enter()
+		pl.g.enter(w)
 		if !pl.travels {
-			defer pl.g.leave()
+			defer pl.g.leave(w)
 			spin()
 			top.ran.Add(1)
 			if inject {
@@ -473,11 +499,11 @@ func (top *propTopology) laneWork(pl *propLane, inject bool, depth int) func(con
 		}
 		// A child gives up the lane's entrance on its first move, so the instrumented region ends before it.
 		spin()
-		pl.g.leave()
+		pl.g.leave(w)
 
 		var iw TaskGroup
 		if pl.inner != nil {
-			if err := pl.inner.fo.MoveTo(cctx); err != nil {
+			if err := pl.inner.fo.MoveTo(cctx, weightOpts(1+i%2)...); err != nil {
 				return err
 			}
 			if err := pl.inner.fo.Schedule(cctx, top.innerTasks(pl.inner)...); err != nil {
@@ -487,7 +513,10 @@ func (top *propTopology) laneWork(pl *propLane, inject bool, depth int) func(con
 			top.addTaskGroup(iw)
 		}
 		for k, si := range pl.stages {
-			if err := si.st.MoveTo(cctx); err != nil {
+			// Interior weights come from the child's own position: many children run at once, with no random source
+			// to share. 1..3, so some exceed an interior limit of 1 or 2.
+			sw := 1 + (i+k)%3
+			if err := si.st.MoveTo(cctx, weightOpts(sw)...); err != nil {
 				return err
 			}
 			if k == 0 && iw != nil {
@@ -495,9 +524,9 @@ func (top *propTopology) laneWork(pl *propLane, inject bool, depth int) func(con
 					return err
 				}
 			}
-			si.g.enter()
+			si.g.enter(sw)
 			spin()
-			si.g.leave()
+			si.g.leave(sw)
 		}
 		top.ran.Add(1)
 		if inject {
@@ -517,8 +546,9 @@ func (top *propTopology) spawn(ctx context.Context, pl *propLane, depth, i int) 
 		return nil
 	}
 	n := int((top.seed + int64(depth)*7 + int64(i)*13 + int64(len(pl.stages))) % 3)
+	w := 1 + (depth+i)%2
 	top.scheduled.Add(int64(n))
-	return pl.fo.Schedule(ctx, pl.branch.NewTasks(n, top.laneWork(pl, false, depth+1)))
+	return pl.fo.Schedule(ctx, pl.branch.NewTasks(n, top.laneWork(pl, false, depth+1, w), WithWeight(w)))
 }
 
 // innerTasks schedules a fixed amount of work on an interior fan-out's lanes (fixed, because this runs on many child
@@ -527,7 +557,7 @@ func (top *propTopology) innerTasks(pf *propFanOut) []Task {
 	var tasks []Task
 	for _, pl := range pf.lanes {
 		top.scheduled.Add(2)
-		tasks = append(tasks, pl.branch.NewTasks(2, top.laneWork(pl, false, 0)))
+		tasks = append(tasks, pl.branch.NewTasks(2, top.laneWork(pl, false, 0, 1)))
 	}
 	return tasks
 }
@@ -599,17 +629,18 @@ func (top *propTopology) assertCommitOrder(t *testing.T) {
 	}
 }
 
-// assertCapacity pins the CAPACITY invariant: no unit's instrumented occupancy ever exceeded the limit it was
-// declared with, and nothing is left inside one.
+// assertCapacity pins the CAPACITY invariant: no unit's instrumented occupancy ever held two or more entries whose
+// weights sum above the limit it was declared with (a lone entry may), and nothing is left inside one.
 func (top *propTopology) assertCapacity(t *testing.T) {
 	t.Helper()
 	for _, g := range top.gauges {
-		cur, peak, ceiling := g.snapshot()
-		if peak > ceiling {
-			t.Errorf("seed %d: %s peaked at %d, above its limit %d", top.seed, g.name, peak, ceiling)
+		cur, entries, violations, ceiling := g.snapshot()
+		if violations != 0 {
+			t.Errorf("seed %d: %s held several entries weighing more than its limit %d together, %d times",
+				top.seed, g.name, ceiling, violations)
 		}
-		if cur != 0 {
-			t.Errorf("seed %d: %s still has %d occupants after the run", top.seed, g.name, cur)
+		if cur != 0 || entries != 0 {
+			t.Errorf("seed %d: %s still has %d entries of weight %d after the run", top.seed, g.name, entries, cur)
 		}
 	}
 }

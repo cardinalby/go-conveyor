@@ -13,7 +13,7 @@ import (
 //
 //	kind                    interior nodes   what a slot means           capacity
 //	---------------------   --------------   -------------------------   -------------------------------------
-//	Pool (FanOut.AddPool)   never            a task running              SetLimit(n): n tasks at once
+//	Pool (FanOut.AddPool)   never            a task running              SetLimit(n): weight n of tasks at once
 //	Lane (FanOut.AddLane)   any number       a child not yet moved on    always 1 (like the conveyor's start)
 //
 // The runtime asks branch.isLane and charges the slot to a fresh child item or to the scheduling item accordingly
@@ -32,43 +32,48 @@ import (
 type Branch interface {
 	Unit
 
-	// NewTask creates a task of one callback — one slot's worth of work on this branch. A nil fn panics.
-	NewTask(fn TaskFunc) Task
+	// NewTask creates a task of one callback — one slot's worth of work on this branch, or WithWeight(w) slots'
+	// worth. A nil fn panics.
+	NewTask(fn TaskFunc, opts ...TaskOption) Task
 
 	// NewTasks creates a task of count independent callbacks fn(ctx, 0)..fn(ctx, count-1), each one slot's worth
-	// of work on this branch. A count of 0 yields a no-op task. A negative count panics, and so does a nil fn with
-	// count > 0.
-	NewTasks(count int, fn func(ctx context.Context, index int) error) Task
+	// of work on this branch, or WithWeight(w) slots' worth. A count of 0 yields a no-op task. A negative count
+	// panics, and so does a nil fn with count > 0.
+	NewTasks(count int, fn func(ctx context.Context, index int) error, opts ...TaskOption) Task
 }
 
 // Pool is a single-step branch of a FanOut's work: a task runs on the slot it was given and is done. SetLimit(n)
-// bounds how many of its tasks run at once.
+// bounds how many of its tasks run at once: n tasks of weight 1, or fewer heavier ones (WithWeight).
 //
 // A pool task cannot move or wait: calling MoveTo or Wait with its context panics. Use a Lane for a branch whose
 // work is a multi-step path. The one node method a pool task may call is Schedule of the pool's own fan-out, to add
 // follow-up work before the task returns.
 //
 // Work is queued per branch by item age: a free slot never goes to a younger item's work while an older item has
-// work queued there. Work that has started is never taken back.
+// work queued there, also when the older item's next task is too heavy to fit yet. Work that has started is never
+// taken back.
 type Pool interface {
 	Branch
 
-	// SetLimit sets how many of this pool's tasks may run at once (default 1), and returns the pool for chaining.
-	// A limit below 1 panics.
+	// SetLimit sets the total weight of this pool's tasks that may run at once (default 1; a task weighs 1 unless
+	// created with WithWeight), and returns the pool for chaining. An empty pool runs a task heavier than the limit
+	// alone. A limit below 1 panics.
 	//
 	// Safe to call at any time, from any goroutine, including on a running conveyor.
 	SetLimit(limit int) Pool
 
-	// Limit returns how many of this pool's tasks may run at once.
+	// Limit returns the total weight of this pool's tasks that may run at once.
 	Limit() int
 
-	// NewTask creates a task of one callback — one slot's worth of work on this pool. A nil fn panics.
-	NewTask(fn TaskFunc) Task
+	// NewTask creates a task of one callback — one slot's worth of work on this pool, or WithWeight(w) slots' worth.
+	// A nil fn panics.
+	NewTask(fn TaskFunc, opts ...TaskOption) Task
 
 	// NewTasks creates a task of count independent callbacks fn(ctx, 0)..fn(ctx, count-1), each one slot's worth
-	// of work on this pool, built lazily as slots free up. A count of 0 yields a no-op task. A negative count
-	// panics, and so does a nil fn with count > 0.
-	NewTasks(count int, fn func(ctx context.Context, index int) error) Task
+	// of work on this pool, built lazily as slots free up. WithWeight(w) gives every callback the weight w; for
+	// different weights create one NewTask per callback. A count of 0 yields a no-op task. A negative count panics,
+	// and so does a nil fn with count > 0.
+	NewTasks(count int, fn func(ctx context.Context, index int) error, opts ...TaskOption) Task
 }
 
 // Lane is a branch of a FanOut's work that is a pipeline in its own right: it has interior nodes (AddStage,
@@ -97,14 +102,18 @@ type Lane interface {
 	AddFanOut(opts ...NodeOption) FanOut
 
 	// NewTask creates a task of one callback — one child journey through this lane. A nil fn panics.
-	NewTask(fn TaskFunc) Task
+	//
+	// WithWeight sets the child's weight at the lane's entrance only. The entrance admits one child at a time, so
+	// it does not change admission there. To weigh the child in the lane's stages, pass WithWeight to its MoveTo.
+	NewTask(fn TaskFunc, opts ...TaskOption) Task
 
 	// NewTasks creates a task of count independent callbacks fn(ctx, 0)..fn(ctx, count-1), each one child journey
 	// through this lane, admitted in index order. A count of 0 yields a no-op task. A negative count panics, and
 	// so does a nil fn with count > 0.
 	//
-	// The ctx each callback receives is the child's own — pass it to the lane's stages, not the item's.
-	NewTasks(count int, fn func(ctx context.Context, index int) error) Task
+	// The ctx each callback receives is the child's own — pass it to the lane's stages, not the item's. WithWeight
+	// applies to every child as in NewTask: at the lane's entrance only.
+	NewTasks(count int, fn func(ctx context.Context, index int) error, opts ...TaskOption) Task
 }
 
 // branch is the implementation behind both Pool and Lane: a series whose start gate is the branch's own unit. The
@@ -134,14 +143,15 @@ func (b *branch) isLane() bool {
 	return ok
 }
 
-func (b *branch) NewTask(fn TaskFunc) Task {
+func (b *branch) NewTask(fn TaskFunc, opts ...TaskOption) Task {
 	if fn == nil {
 		panic(fmt.Errorf("%s.NewTask: %w", b, errNilTaskFunc))
 	}
-	return Task{branch: b, src: &singleSource{fn: fn}}
+	cfg := newTaskConfig(opts)
+	return Task{branch: b, src: &singleSource{sourceState: sourceState{w: cfg.weight}, fn: fn}}
 }
 
-func (b *branch) NewTasks(count int, fn func(ctx context.Context, index int) error) Task {
+func (b *branch) NewTasks(count int, fn func(ctx context.Context, index int) error, opts ...TaskOption) Task {
 	if count < 0 {
 		panic(fmt.Errorf("%s.NewTasks(%d): %w: want >= 0", b, count, errInvalidValue))
 	}
@@ -151,7 +161,8 @@ func (b *branch) NewTasks(count int, fn func(ctx context.Context, index int) err
 	if fn == nil {
 		panic(fmt.Errorf("%s.NewTasks: %w", b, errNilTaskFunc))
 	}
-	return Task{branch: b, src: &countSource{count: count, fn: fn}}
+	cfg := newTaskConfig(opts)
+	return Task{branch: b, src: &countSource{sourceState: sourceState{w: cfg.weight}, count: count, fn: fn}}
 }
 
 // poolHandle is the Pool handed out by AddPool.
@@ -167,10 +178,10 @@ func (p *poolHandle) SetLimit(limit int) Pool {
 
 func (p *poolHandle) Limit() int { return int(p.b.start.limit.Load()) }
 
-func (p *poolHandle) NewTask(fn TaskFunc) Task { return p.b.NewTask(fn) }
+func (p *poolHandle) NewTask(fn TaskFunc, opts ...TaskOption) Task { return p.b.NewTask(fn, opts...) }
 
-func (p *poolHandle) NewTasks(count int, fn func(ctx context.Context, index int) error) Task {
-	return p.b.NewTasks(count, fn)
+func (p *poolHandle) NewTasks(count int, fn func(ctx context.Context, index int) error, opts ...TaskOption) Task {
+	return p.b.NewTasks(count, fn, opts...)
 }
 
 // laneHandle is the Lane handed out by AddLane.
@@ -194,8 +205,8 @@ func (l *laneHandle) RetainFor(ctx context.Context, fn TaskFunc) TaskGroup {
 	return l.b.fanout.series.conveyor.retainFor(ctx, l.b.start, fn)
 }
 
-func (l *laneHandle) NewTask(fn TaskFunc) Task { return l.b.NewTask(fn) }
+func (l *laneHandle) NewTask(fn TaskFunc, opts ...TaskOption) Task { return l.b.NewTask(fn, opts...) }
 
-func (l *laneHandle) NewTasks(count int, fn func(ctx context.Context, index int) error) Task {
-	return l.b.NewTasks(count, fn)
+func (l *laneHandle) NewTasks(count int, fn func(ctx context.Context, index int) error, opts ...TaskOption) Task {
+	return l.b.NewTasks(count, fn, opts...)
 }

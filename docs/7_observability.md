@@ -52,8 +52,8 @@ And per node, in `UnitStat`:
 
 | Field      | Meaning                                                                                                                                                                                |
 |------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `Occupied` | items running a stage's code / items inside a fan-out (entered and not yet moved on) / pieces of a branch's work in flight (for a lane: children at its entrance). Also a slot kept by an item that has moved on: a `Retain` not released yet, a `RetainFor` in flight, or the previous stage's slot an item already inside a `Balanced` or `Strict` fan-out still holds (see below). |
-| `Limit`    | that node's capacity — the denominator. It travels with `Occupied` because 3 is saturated at limit 3 and idle at limit 300, and the two are read under one lock, so they always agree. |
+| `Occupied` | items running a stage's code / items inside a fan-out (entered and not yet moved on) / pieces of a branch's work in flight (for a lane: children at its entrance). Also a slot kept by an item that has moved on: a `Retain` not released yet, a `RetainFor` in flight, or the previous stage's slot an item already inside a `Balanced` or `Strict` fan-out still holds (see below). In **weight units**: an item or task counts 1 unless it was given a `WithWeight`; an entry heavier than the limit, admitted alone, shows `Occupied` above `Limit`. |
+| `Limit`    | that node's capacity, in the same units — the denominator. It travels with `Occupied` because 3 is saturated at limit 3 and idle at limit 300, and the two are read under one lock, so they always agree. |
 | `Queued`   | what is piled up **in front of** the node: items in a stage's or fan-out's waiting room, or — for a branch — collections of work not yet fully handed out (one per `Schedule` call after entry that touched the branch; all calls before entry form one). |
 
 `Queued` needs no capacity to interpret: any queueing at all means that node is not keeping up with its input, which
@@ -81,9 +81,11 @@ full pool; the pool's `Queued` names it. Held slots are not reported as a separa
 Work prepared with `Schedule` before entering a fan-out is not shown anywhere: it is neither occupancy nor backlog
 until the item enters.
 
-So the two signals worth alerting on are `Occupied.Max == Limit` (saturated) and a `Queued` that never returns to
-zero (falling behind) — and the node they point at is the one to give more capacity, with `SetLimit` or
-`SetQueueSize`, both of which take effect on a running conveyor.
+So the two signals worth alerting on are `Occupied.Max >= Limit` (saturated; a lone entry heavier than the limit
+goes above it) and a `Queued` that never returns to zero (falling behind) — and the node they point at is the one to
+give more capacity, with `SetLimit` or `SetQueueSize`, both of which take effect on a running conveyor. With
+`WithWeight` a node can also block below its limit (limit 4, weight 3 inside, the next entry of weight 2 waits); that
+shows as `Queued` in its waiting room, or as a busy previous node.
 
 ---
 
