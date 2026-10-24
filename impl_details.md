@@ -492,8 +492,9 @@ into it; the slot follows the whole tree.
 
 `Retain` (the stage variant without a task) is not a task group. It adds a `stageHold` to `item.stageHolds`, which
 `isRetaining` checks next to the task groups, and its `release` removes it and runs the same sweep as `releaseRetained`
-(`run.releaseStageHold`). Holds are not joined by `completeItem`: a hold never released would otherwise block the item,
-and with it every later item, forever. `finishItem` drops what is left, after the task groups were joined, so a release from
+(`run.releaseStageHold`). Only the first call of a `release` takes `mu`; later calls return on an atomic flag, so
+calling it at every task start costs nothing. Holds are not joined by `completeItem`: a hold never released would
+otherwise block the item, and with it every later item, forever. `finishItem` drops what is left, after the task groups were joined, so a release from
 a task can never come after its slot was freed; only a goroutine the user started can outlive it. Both `Retain` and
 `RetainFor` require the item to be in the stage now (`occupied > 0` and `reachedRank == u.rank`): occupancy alone is
 not enough, as an earlier retain keeps the slot occupied after the item moved on, and whether that one has ended yet

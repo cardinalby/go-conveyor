@@ -45,8 +45,8 @@ The reason is that there are different units of work:
 
 Both count 1 per unit of work by default. To make a limit count something else — messages while items are batches,
 megabytes while tasks are files — give the item or the task a weight with `WithWeight`
-(see [Shared Stages](3_shared-stages.md#weighted-items) and
-[Fan-out](4_fan-out.md#weighted-tasks-a-pool-limit-that-is-a-budget)). To process the messages of a batch in parallel,
+(see [Stages](guide/1_stages.md#weights-limit-by-size-not-by-count) and
+[weighted tasks](patterns.md#limit-memory-weighted-tasks)). To process the messages of a batch in parallel,
 split the batch into tasks on a pool or a lane.
 
 ## Q3. Backpressure
@@ -62,7 +62,7 @@ The basic back-pressure strategy (same as for channels) is:
 
 There are smarter strategies possible that slow down the "read" stage before the next stage is full.
 The lib doesn't provide such strategies out of the box, but you can build your own back-pressure manager by 
-using [observability metrics](./7_observability.md) and dynamically adjusted limits and queue sizes for stages.
+using [observability metrics](guide/4_observability.md) and dynamically adjusted limits and queue sizes for stages.
 
 ## Q4. FanOut.MoveTo
 
@@ -91,7 +91,7 @@ Why does a fan-out let an item in while its pools are full? Isn't that where the
 Entry is by item slot and by turn only, in every backpressure mode. So the fan-out's `SetLimit` always means the same
 thing — how many items may have work outstanding here — and an item is never kept out by a pool it does not use.
 Pressure on the pools is expressed by **when the previous stage is released** instead:
-[SetBackpressure](4_fan-out.md#setbackpressure-when-the-previous-stage-is-released) chooses on entry (`Buffered`), at
+[SetBackpressure](reference/backpressure.md#fan-out-setbackpressure) chooses on entry (`Buffered`), at
 the first task start (`Balanced`), or at one start per branch of the initial batch (`Strict`). An item whose tasks
 wait for a full pool keeps the stage before it busy, which is where the reader feels it.
 
@@ -128,7 +128,7 @@ deadlock-freedom argument of the library rests on the opposite: a running task w
 holds nothing. So `Wait` (and every move) with a task's context panics.
 
 What a task may do is `Schedule` — a non-blocking enqueue. If a step needs all the siblings done, make that step a
-task of its own and let the last sibling schedule it (see [Join as a continuation](4_fan-out.md#join-as-a-continuation)).
+task of its own and let the last sibling schedule it (see [Run a final step after a group of tasks](patterns.md#run-a-final-step-after-a-group-of-tasks)).
 The ItemProcessor, which holds no branch slot, is the one that waits: with `Wait`, or by leaving the fan-out.
 
 ## Q9. Stripped contexts
@@ -150,6 +150,4 @@ cancellation and adds its own.
 
 ---
 
-| Prev                         | Next                                 |
-|------------------------------|--------------------------------------|
-| [⬅ Shutdown](9_shutdown.md) | [Item cleanup ➡](11_item-cleanup.md) |
+[⬅ Errors](reference/errors.md) | [Benchmarks ➡](benchmarks.md)

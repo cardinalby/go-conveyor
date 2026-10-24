@@ -148,23 +148,24 @@ You still have a **single function** that processes a single batch, but the Conv
 - **Not all topologies** (possible with channels) can be expressed (windowing, feedback loops, splits without join, etc.)
 - Worse performance compared to channels for CPU-bound scenarios
   - The lib is optimized for IO-bound scenarios (especially if each item is a batch of messages)
-  - [Any significant difference](docs/8_benchmarks.md) is only observable if your stages take less than
+  - [Any significant difference](docs/benchmarks.md) is only observable if your stages take less than
     **100 microseconds** to process an item / batch.
 
 # Features
 
-See the [docs](docs/README.md) for guides on these features:
+The [docs](docs/README.md) have three parts:
 
-- [Retain previous stage longer](docs/1_retain-previous-stage.md)
-- [Queues](docs/2_queues.md)
-- [Shared Stages](docs/3_shared-stages.md)
-- [Fan-out (scatter/gather)](docs/4_fan-out.md): pools, `Schedule` / `Wait` rounds, tasks that spawn follow-ups, task errors, `Retain` and `TaskGroup.Wait`
-- [Lanes: when a branch is a pipeline](docs/5_lanes.md)
-- [Conditional MoveTo](docs/6_conditional-move-to.md)
-- [Observability](docs/7_observability.md)
-- [Shutdown](docs/9_shutdown.md)
-- [Item cleanup with Defer](docs/11_item-cleanup.md)
-- [Design FAQ](docs/10_design_faq.md)
+- **[Guide](docs/guide)**, read in order; it extends the pipeline above step by step:
+  [Stages](docs/guide/1_stages.md) (limits, waiting rooms, weights),
+  [Fan-out](docs/guide/2_fan-out.md) (pools, lanes, task errors),
+  [Shutdown](docs/guide/3_shutdown.md),
+  [Observability](docs/guide/4_observability.md)
+- **[Patterns](docs/patterns.md)**: recipes by problem, e.g. rounds of tasks, load then compute, `Retain`,
+  `TryMoveTo`, dead-letter queues, cleanup with `Defer`
+- **[Reference](docs/reference)**: exact rules for [ordering](docs/reference/ordering.md),
+  [backpressure](docs/reference/backpressure.md) and [errors](docs/reference/errors.md)
+
+Also: [Design FAQ](docs/design_faq.md).
 
 ## [★ Interactive demo](https://cardinalby.github.io/go-conveyor/)
 

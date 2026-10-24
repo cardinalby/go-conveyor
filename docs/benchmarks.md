@@ -17,6 +17,4 @@ Graphs show throughput (items/sec) for different base delays.
 
 ---
 
-| Prev                                   | Next                         |
-|----------------------------------------|------------------------------|
-| [⬅ Observability](7_observability.md) | [Shutdown ➡](9_shutdown.md) |
+[⬅ Design FAQ](design_faq.md) | [Documentation](README.md)

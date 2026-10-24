@@ -147,6 +147,35 @@ func TestHoldTwoReleasesBothNeeded(t *testing.T) {
 	})
 }
 
+// TestHoldReleasedAtEveryTaskStart: every task calls the same release at its start, concurrently. The first call frees
+// the stage for the next item, the rest do nothing.
+func TestHoldReleasedAtEveryTaskStart(t *testing.T) {
+	c := New()
+	a := c.AddStage(WithName("a"))
+	fo := c.AddFanOut(WithName("fo")).SetLimit(3).SetBackpressure(BackpressureBuffered)
+	pool := fo.AddPool(WithName("pool")).SetLimit(8)
+
+	const items = 4
+	var taskStarted [items + 1]atomic.Bool
+	runNOK(t, c, items, func(ctx context.Context, no int64) error {
+		if err := a.MoveTo(ctx); err != nil {
+			return err
+		}
+		if no > 1 && !taskStarted[no-1].Load() {
+			t.Errorf("item %d entered the held stage before a task of item %d started", no, no-1)
+		}
+		release := a.Retain(ctx)
+		if err := fo.Schedule(ctx, pool.NewTasks(100, func(ctx context.Context, i int) error {
+			taskStarted[no].Store(true)
+			release()
+			return nil
+		})); err != nil {
+			return err
+		}
+		return fo.MoveTo(ctx)
+	})
+}
+
 // TestHoldMixedWithRetainFor: a stage kept by both Retain and RetainFor is freed only when the release is called and
 // the bgOp has returned.
 func TestHoldMixedWithRetainFor(t *testing.T) {

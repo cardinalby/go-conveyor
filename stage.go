@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 )
 
 // RetainableStage is a stage whose slot the item can keep after moving on: a Stage, or the conveyor's starting
@@ -16,10 +17,10 @@ type RetainableStage interface {
 	// while the item is still in the stage changes nothing. Use it to keep the next item out of the stage while this
 	// item's later work (in the ItemProcessor or in its fan-out tasks) still uses the same resource.
 	//
-	// release may be called from any goroutine, more than once. Each Retain call holds the slot until its own
-	// release is called. A hold not released by then ends when the item completes, after all its tasks finished:
-	// do not call release from a goroutine you started yourself and expect it to keep the stage after the item
-	// returns — use RetainFor for background work.
+	// release may be called from any goroutine, more than once; calls after the first are cheap, so every task may
+	// call it. Each Retain call holds the slot until its own release is called. A hold not released by then ends when
+	// the item completes, after all its tasks finished: do not call release from a goroutine you started yourself and
+	// expect it to keep the stage after the item returns — use RetainFor for background work.
 	//
 	// On a finished item the returned release does nothing.
 	//
@@ -189,7 +190,13 @@ func (c *conveyor) retain(ctx context.Context, u *unit) func() {
 	checkInStage(it, u)
 	h := &stageHold{unit: u.index}
 	it.stageHolds = append(it.stageHolds, h)
-	return func() { r.releaseStageHold(it, h) }
+	// Only the first call takes mu: a release called at every task start must not contend on it.
+	var released atomic.Bool
+	return func() {
+		if !released.Swap(true) {
+			r.releaseStageHold(it, h)
+		}
+	}
 }
 
 // retainFor hands the slot of stage unit u to the task fn: the body of RetainFor on a stage, the starting stage and a
