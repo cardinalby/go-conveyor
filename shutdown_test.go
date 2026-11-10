@@ -844,20 +844,25 @@ func TestShutdownCancelsChildren(t *testing.T) {
 }
 
 // TestRunReusableAfterShutdown: a second Run starts from fresh state — item numbering restarts and no occupancy
-// leaks — and Stats is the zero value once a run has returned.
+// leaks — and an Observer's sums are back at 0 once a run has returned.
 func TestRunReusableAfterShutdown(t *testing.T) {
 	const want = 6
 	const perItem = 2
-	c := New()
+	c, rec := newObserved()
 	a := c.AddStage(WithName("a")).SetLimit(2)
 	fo := c.AddFanOut(WithName("fo")).SetLimit(2)
 	pool := fo.AddPool(WithName("pool")).SetLimit(2)
 	commit := c.AddStage(WithName("commit"))
 
 	assertIdle := func(round int) {
-		s := c.Stats()
-		if s.Units != nil || s.InFlight != (Gauge{}) || s.LiveWorkers != (Gauge{}) {
-			t.Fatalf("round %d: Stats after the run = %+v, want the zero value", round, s)
+		if implOf(c).currentRun.Load() != nil {
+			t.Fatalf("round %d: the conveyor still has a current run after Run returned", round)
+		}
+		if round > 0 {
+			rec.assertBalanced(t)
+		}
+		if t.Failed() {
+			t.Fatalf("round %d: the observer's sums are not back at 0", round)
 		}
 	}
 	assertIdle(0)

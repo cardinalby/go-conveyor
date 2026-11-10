@@ -289,7 +289,7 @@ func (w *taskGroup) Wait(ctx context.Context) error {
 	}
 	r := w.run
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	if it.finished {
 		return ErrStaleContext // a context decoupled from cancellation; normally waitUntil catches the cancel first
 	}

@@ -312,7 +312,7 @@ func TestRetainedStageFillsItsWaitingRoom(t *testing.T) {
 		// The first item has moved on to `after`, yet s is still occupied — by its retained slot — and the two items
 		// behind it are standing in the waiting room rather than on the node behind them.
 		waitFor(t, "the retained stage to be held with a full waiting room", func() bool {
-			return occupancyOf(c, s) == 1 && queuedOf(c, s) == 2
+			return occupancyOf(c, s) == 1 && queueOccupancy(c, s) == 2
 		})
 		if got := entered.Load(); got != 1 {
 			t.Errorf("%d items ran the stage's code, want 1 — a waiting room does not relax the retained slot", got)

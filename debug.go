@@ -32,7 +32,7 @@ func (c *conveyor) DebugUnitOccupants() []UnitOccupants {
 		return nil
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 
 	n := len(c.units)
 	inBody := make([][]Occupant, n)

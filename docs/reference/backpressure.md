@@ -46,13 +46,13 @@ Some slots belong to an item that is already in a later node:
 - `Retain` on a stage, the read stage or a lane keeps the slot until `release` is called. `RetainFor` and
   `FanOut.Retain` keep it until the work is done.
 - Under `Balanced` or `Strict` an item inside a fan-out keeps the previous node's slot until its initial batch starts.
-  If it came from the fan-out's waiting room, it keeps that place instead, counted in `Queued`.
+  If it came from the fan-out's waiting room, it keeps that place instead, counted as queued.
 
-Both show up as `Occupied` (or `Queued`) of the earlier node in [Stats](../guide/4_observability.md), and
+Both show up as occupancy (or queue) events of the earlier node in the [Observer](../guide/4_observability.md), and
 [DebugUnitOccupants](https://pkg.go.dev/github.com/cardinalby/go-conveyor#Conveyor.DebugUnitOccupants) lists the item
 in both nodes.
 
-To slow down reading before a node is full, build your own strategy on `Stats` and runtime limits
+To slow down reading before a node is full, build your own strategy on `Observer` events and runtime limits
 (see [Design FAQ](../design_faq.md#q3-backpressure)).
 
 ---

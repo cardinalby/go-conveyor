@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 )
@@ -157,16 +158,15 @@ func TestPositionalNames(t *testing.T) {
 	}
 }
 
-// TestPositionalNamesInStats: the same positional names identify the nodes in Stats, where a caller that named
-// nothing still has to be able to tell the entries apart.
-func TestPositionalNamesInStats(t *testing.T) {
-	c := New()
+// TestPositionalNamesInObserverEvents: the same positional names identify the nodes in Observer events, where a
+// caller that named nothing still has to be able to tell the nodes apart.
+func TestPositionalNamesInObserverEvents(t *testing.T) {
+	c, rec := newObserved()
 	s := c.AddStage()
 	fo := c.AddFanOut()
 	lane := fo.AddLane()
 	in := lane.AddStage()
 
-	var got Stats
 	err := runOnce(t, c, func(ctx context.Context) error {
 		if err := s.MoveTo(ctx); err != nil {
 			return err
@@ -181,7 +181,6 @@ func TestPositionalNamesInStats(t *testing.T) {
 			return err
 		}
 		w := fo.Retain(ctx)
-		got = c.Stats()
 		<-w.Finished()
 		return groupErr(w)
 	})
@@ -189,8 +188,8 @@ func TestPositionalNamesInStats(t *testing.T) {
 		t.Fatalf("run failed: %v", err)
 	}
 	for _, name := range []string{"start", "stage 1", "fan-out 2", "fan-out 2.1", "fan-out 2.1 / stage 1"} {
-		if _, ok := unitStatByName(got, name); !ok {
-			t.Fatalf("no Stats entry named %q, got %v", name, statNames(got))
+		if got := rec.occupiedUnits(); !slices.Contains(got, name) {
+			t.Fatalf("no Observer event for a unit named %q, got %v", name, got)
 		}
 	}
 }
@@ -317,10 +316,10 @@ func TestTopologyFrozenFromTheFirstRun(t *testing.T) {
 	}
 }
 
-// TestStartingStageHandle: the implicit start stage is a real unit with limit 1, named "start", and it leads the Stats
-// entries so a caller can watch the gate that paces item creation.
+// TestStartingStageHandle: the implicit start stage is a real unit with limit 1, named "start", and its handle
+// matches its Observer events so a caller can watch the gate that paces item creation.
 func TestStartingStageHandle(t *testing.T) {
-	c := New()
+	c, rec := newObserved()
 	s := c.AddStage(WithName("s"))
 
 	start := c.StartingStage()
@@ -331,22 +330,15 @@ func TestStartingStageHandle(t *testing.T) {
 		t.Fatalf("start unit limit = %d, want 1", got)
 	}
 
-	var got Stats
 	err := runOnce(t, c, func(ctx context.Context) error {
-		got = c.Stats()
 		return s.MoveTo(ctx)
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("run failed: %v", err)
 	}
-	if len(got.Units) == 0 {
-		t.Fatalf("Stats reported no units")
-	}
-	if got.Units[0].Unit != c.StartingStage() {
-		t.Fatalf("first Stats entry = %s, want the start unit", got.Units[0].Unit)
-	}
-	if got.Units[0].Limit != 1 {
-		t.Fatalf("start unit Stats limit = %d, want 1", got.Units[0].Limit)
+	// Handles of one conveyor compare equal, so the events of the start stage match StartingStage().
+	if peak := rec.occ(c.StartingStage()).peak; peak != 1 {
+		t.Fatalf("observed peak of StartingStage() = %d, want 1", peak)
 	}
 }
 

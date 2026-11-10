@@ -1,64 +1,107 @@
 # Observability
 
-To see which node of the pipeline is the bottleneck, ask the conveyor for a snapshot with
-[Stats](https://pkg.go.dev/github.com/cardinalby/go-conveyor#Conveyor.Stats). The conveyor never pushes metrics.
+To see which node of the pipeline is the bottleneck, give the conveyor an
+[Observer](https://pkg.go.dev/github.com/cardinalby/go-conveyor#Observer). The conveyor calls its hooks on every
+change: an item enters or leaves a node, a task starts or ends, work starts or stops waiting.
 
 Name the nodes with `WithName` if you chart them. An unnamed node gets a positional name (`"stage 2"`,
 `"fan-out 3.1"`) that changes when you insert a node in front of it.
 
 ```go
-c := conveyor.New()
+c := conveyor.New(conveyor.WithObserver(conveyor.Observer{
+    Occupied: func(e conveyor.OccupiedEvent) {
+        node := e.Unit.String() // "fetch", "dbsWrite", "db1Write", ... or "start" for the read stage
+        metrics.UpDownCounter("conveyor.node.occupied", e.Weight, "node", node)
+        metrics.Histogram("conveyor.node.waited", e.Waited, "node", node)
+    },
+    Released: func(e conveyor.ReleasedEvent) {
+        node := e.Unit.String()
+        metrics.UpDownCounter("conveyor.node.occupied", -e.Weight, "node", node)
+        metrics.Histogram("conveyor.node.held", e.Held, "node", node)
+    },
+    Queued:   func(e conveyor.QueueEvent) { metrics.UpDownCounter("conveyor.node.queued", 1, "node", e.Unit.String()) },
+    Dequeued: func(e conveyor.QueueEvent) { metrics.UpDownCounter("conveyor.node.queued", -1, "node", e.Unit.String()) },
+    ItemDone: func(e conveyor.ItemDoneEvent) { metrics.Histogram("conveyor.item.duration", e.Duration) },
+}))
 fetch := c.AddStage(conveyor.WithName("fetch")).SetLimit(3)
 dbsWrite := c.AddFanOut(conveyor.WithName("dbsWrite")).SetLimit(2)
 db1Write := dbsWrite.AddPool(conveyor.WithName("db1Write")).SetLimit(2)
 db2Write := dbsWrite.AddPool(conveyor.WithName("db2Write")).SetLimit(3)
 commit := c.AddStage(conveyor.WithName("commit")).SetQueueSize(2)
-
-// ONE reader, on a timer
-go func() {
-    for range time.Tick(10 * time.Second) {
-        s := c.Stats()
-        metrics.Gauge("conveyor.items_in_flight", s.InFlight.Max)
-        for _, u := range s.Units {
-            node := u.Unit.String() // "fetch", "dbsWrite", "db1Write", ... or "start" for the read stage
-            metrics.Gauge("conveyor.node.occupied", u.Occupied.Max, "node", node)
-            metrics.Gauge("conveyor.node.limit", u.Limit, "node", node)
-            metrics.Gauge("conveyor.node.queued", u.Queued.Max, "node", node)
-        }
-    }
-}()
 ```
 
-## Gauges are windows
+Set only the hooks you need: a nil hook costs nothing. Pass `WithObserver` several times to add several observers.
 
-`InFlight`, `LiveWorkers`, `Occupied` and `Queued` are `Gauge{Min, Max, Last}`: the range since the previous `Stats`
-call, and the value now. A spike between two reads shows up in `Max`.
+## The events
 
-> ⚠️ Reading **resets** the windows. Use exactly one reader: two readers split the windows between them.
+| Hook             | When                                                    | Carries                                    |
+|------------------|---------------------------------------------------------|--------------------------------------------|
+| `ItemStarted`    | an item is created                                      | `InFlight`                                 |
+| `ItemDone`       | an item completed, its `Defer` functions returned       | `InFlight`, `Duration`, `Err`              |
+| `Occupied`       | an item enters a node, or a task starts on a branch     | `Unit`, `Weight`, `Occupied`, `Waited`     |
+| `Released`       | that [weight](1_stages.md#weights-limit-by-size-not-by-count) is given back | `Unit`, `Weight`, `Occupied`, `Held` |
+| `Queued`         | an item steps into a waiting room, or work is queued on a branch | `Unit`, `Queued`                  |
+| `Dequeued`       | it stops waiting: admitted, handed out, canceled        | `Unit`, `Queued`                           |
+| `WorkersChanged` | a goroutine that runs items is started or exits         | `Delta`, `Live`                            |
 
-## What the numbers mean
+- `InFlight` counts one per running ItemProcessor call. Lane children are not counted.
+- `Unit` is the node's handle: compare it with `fetch`, `db1Write` or `c.StartingStage()`, or call `String()`.
+- `Waited` is the time an item waited for the node in `MoveTo`, or the time a task stood in the branch's queue.
+  It does not include the time `MoveTo` waited for the item's own fan-out tasks, and it is 0 for `TryMoveTo`.
+- `Held` is the time the weight was kept. It includes slots that items keep after they moved on: with `Retain`, or
+  while a fan-out holds the previous stage (see
+  [Backpressure](../reference/backpressure.md#slots-held-by-items-that-moved-on)).
 
-| Field           | Meaning                                                                                                  |
-|-----------------|----------------------------------------------------------------------------------------------------------|
-| `InFlight`      | items in flight: one per running ItemProcessor call. Lane children are not counted.                      |
-| `LiveWorkers`   | goroutines that run items. Compare with `InFlight` to see goroutine reuse.                               |
-| `Units`         | one entry per node and per branch, in creation order. Index 0 is the read stage.                         |
-| `Unit.Occupied` | items in a node, or tasks on a branch, in [weight](1_stages.md#weights-limit-by-size-not-by-count) units |
-| `Unit.Limit`    | the node's limit, in the same units                                                                      |
-| `Unit.Queued`   | what waits in front of the node: items in its waiting room, or work queued on a branch                   |
+Field details: [OccupiedEvent](https://pkg.go.dev/github.com/cardinalby/go-conveyor#OccupiedEvent),
+[QueueEvent](https://pkg.go.dev/github.com/cardinalby/go-conveyor#QueueEvent).
 
-`Occupied` also counts slots that items keep after they moved on: with `Retain`, or while a fan-out holds the
-previous stage (see [Backpressure](../reference/backpressure.md#slots-held-by-items-that-moved-on)). Field details:
-[UnitStat](https://pkg.go.dev/github.com/cardinalby/go-conveyor#UnitStat).
+## Change and level
+
+Every event carries the change (`Weight`, `Delta`, or one entry for a queue event) and the level right after it
+(`Occupied`, `Queued`, `InFlight`, `Live`). Use the one that fits your metric:
+
+- **Current value**: add the changes, as the example does. When `Run` returns, every sum is back at 0.
+- **Peak**: keep the max of the levels.
+
+```go
+var fetchPeak atomic.Int64
+// in the Occupied hook:
+if e.Unit == fetch {
+    for {
+        peak := fetchPeak.Load()
+        if int64(e.Occupied) <= peak || fetchPeak.CompareAndSwap(peak, int64(e.Occupied)) {
+            break
+        }
+    }
+}
+```
+
+Do not store the level as the current value: events of different goroutines can arrive out of order, so the last
+level you got may not be the newest. The sum and the max are correct in any order.
+
+## Rules for hooks
+
+- Hooks run on the goroutine that caused the event, with no conveyor lock held. They may call the conveyor, e.g.
+  `fetch.Limit()` or `fetch.SetLimit(n)`.
+- Hooks are called from many goroutines at once: use atomics or a lock.
+- Keep hooks fast. A slow hook works like slow code in that item or task: the items behind it wait as the order
+  requires, the rest of the conveyor goes on. `ItemStarted` and the start of a worker are reported while the new
+  item is still in the starting stage, so a slow hook there delays the next item.
+- No event is lost, and all events are delivered before `Run` returns. So a hook that never returns keeps `Run`
+  from returning.
+- Do not panic in a hook, and do not call `runtime.Goexit` (`t.FailNow` and `t.Fatal` do). The other observers
+  still get the event, but then the panic goes on. For an event caused by a call like `MoveTo` it reaches the
+  caller. Many events (`ItemStarted`, `ItemDone`, the events of pool tasks, releases when an item completes) are
+  delivered on the conveyor's own goroutines, and a panic there ends the program.
 
 ## What to alert on
 
-- `Occupied.Max >= Limit`: the node is saturated.
-- `Queued` never returns to 0: the node is falling behind.
+- `Occupied >= Limit()`: the node is saturated.
+- The queued sum never returns to 0, or `Waited` grows: the node is falling behind.
 
 Give that node more capacity with `SetLimit` or `SetQueueSize`. Both work on a running conveyor.
 
-If **fetch** stays saturated while **dbsWrite** has free slots, items wait for a full pool: the pool's `Queued`
+If **fetch** stays saturated while **dbsWrite** has free slots, items wait for a full pool: the pool's queued sum
 shows which one.
 
 ---

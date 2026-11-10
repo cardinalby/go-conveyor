@@ -121,7 +121,7 @@ func UntilShutdown(ctx context.Context) context.Context {
 		return ctx
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	if ctx != it.ctx {
 		out, _ := r.newUntilShutdown(ctx)
 		return out
@@ -284,13 +284,13 @@ func (c *conveyor) actingItem(ctx context.Context, verb string, u *unit, checkCa
 		// The item already finished; its context must no longer drive transitions. Normally the context is canceled
 		// on finish and caught by waitUntil — this guards a caller that decoupled its ctx from cancellation (e.g.
 		// context.WithoutCancel).
-		r.mu.Unlock()
+		r.unlock()
 		return nil, nil, ErrStaleContext
 	}
 	if checkCancel {
 		if err := it.cancelCause(ctx); err != nil {
 			r.dropDormantIfCanceled(it)
-			r.mu.Unlock()
+			r.unlock()
 			return nil, nil, err
 		}
 	}

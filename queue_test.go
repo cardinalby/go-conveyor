@@ -417,7 +417,7 @@ func TestSharedStageWithWaitingRoomAdmitsLimitPlusQueue(t *testing.T) {
 		// Both items must be inside the stage's *code*, not merely admitted: a slot is taken inside MoveTo, before the
 		// item gets to run, so releasing on occupancy alone could let the first one leave before the second arrives.
 		waitFor(t, "the stage full with a full waiting room", func() bool {
-			return g.current() == 2 && occupancyOf(c, s) == 2 && queuedOf(c, s) == 2
+			return g.current() == 2 && occupancyOf(c, s) == 2 && queueOccupancy(c, s) == 2
 		})
 		// Everything is blocked, so nothing can move between the check above and this read.
 		if got := entered.Load(); got != 2 {
@@ -471,14 +471,14 @@ func TestFanOutQueueCreatedAtRuntime(t *testing.T) {
 		waitFor(t, "two items blocked at the fan-out's door", func() bool {
 			return inFo.Load() == 1 && atPrev.Load() >= 3
 		})
-		if q := queuedOf(c, fo); q != 0 {
+		if q := queueOccupancy(c, fo); q != 0 {
 			t.Errorf("fan-out reports %d items waiting before it has a waiting room, want 0", q)
 		}
 		fo.SetQueueSize(2)
 		if !waitFor(t, "the blocked items to step into the new waiting room", func() bool {
-			return queuedOf(c, fo) == 2
+			return queueOccupancy(c, fo) == 2
 		}) {
-			t.Errorf("queued = %d after the raise, want 2", queuedOf(c, fo))
+			t.Errorf("queued = %d after the raise, want 2", queueOccupancy(c, fo))
 		}
 		close(release)
 		cancel()
@@ -512,7 +512,7 @@ func TestFanOutQueueCreatedAtRuntime(t *testing.T) {
 // derived call context is canceled) leaves the item standing there. Retrying the move resumes waiting for the node
 // from that spot: with room for two, the waiting room still never counts the item twice.
 func TestRetryFromWaitingRoomTakesNoSecondQueuedSlot(t *testing.T) {
-	c := New()
+	c, rec := newObserved()
 	s := c.AddStage(WithName("s")).SetQueueSize(2)
 
 	release := make(chan struct{})
@@ -548,8 +548,8 @@ func TestRetryFromWaitingRoomTakesNoSecondQueuedSlot(t *testing.T) {
 		if got := queueOccupancy(c, s); got != 0 {
 			t.Errorf("s waiting room holds %d after the item entered, want 0", got)
 		}
-		if st, ok := unitStatByName(c.Stats(), "s"); !ok || st.Queued.Max != 1 {
-			t.Errorf("s Queued.Max = %d over the run, want 1: a retried move must not count the item twice", st.Queued.Max)
+		if peak := rec.queue(s).peak; peak != 1 {
+			t.Errorf("s queue peak = %d over the run, want 1: a retried move must not count the item twice", peak)
 		}
 		return nil
 	})

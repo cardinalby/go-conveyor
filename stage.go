@@ -128,7 +128,7 @@ func (s *stage) MoveTo(ctx context.Context, opts ...MoveOption) error {
 	if err != nil {
 		return fmt.Errorf("move to %s: %w", s, err)
 	}
-	defer r.mu.Unlock()
+	defer r.unlock()
 	r.checkEnterOrder(it, s.work) // panics on backward / repeat entry (misuse)
 	if err := r.enterUnit(ctx, it, s.work, true, cfg.weight); err != nil {
 		return fmt.Errorf("move to %s: %w", s, err)
@@ -144,7 +144,7 @@ func (s *stage) TryMoveTo(ctx context.Context, opts ...MoveOption) (bool, error)
 	if err != nil {
 		return false, fmt.Errorf("try move to %s: %w", s, err)
 	}
-	defer r.mu.Unlock()
+	defer r.unlock()
 	r.checkEnterOrder(it, s.work) // panics on backward / repeat entry (misuse)
 	return r.tryEnterUnit(it, s.work, true, cfg.weight)
 }
@@ -184,7 +184,7 @@ func (c *conveyor) retain(ctx context.Context, u *unit) func() {
 		// No item to hold the slot for, and no error to return: a silent no-op would lose the exclusivity asked for.
 		panic(fmt.Errorf("retain %s: %w", u, err))
 	}
-	defer r.mu.Unlock()
+	defer r.unlock()
 	// No cancellation check: a canceled call ctx does not stop the item from moving on with its own context, so the
 	// hold is kept in any case. On a canceled item it is harmless: finishItem drops it.
 	checkInStage(it, u)
@@ -213,7 +213,7 @@ func (c *conveyor) retainFor(ctx context.Context, u *unit, fn TaskFunc) TaskGrou
 		// No item to charge: hand back a standalone finished task group carrying the reason.
 		return standaloneTaskGroup(fmt.Errorf("retain %s: %w", u, err))
 	}
-	defer r.mu.Unlock()
+	defer r.unlock()
 	if err := it.cancelCause(ctx); err != nil {
 		return finishedTaskGroup(r, it, err) // the item is canceled (on ctx or on its own context): do not run fn
 	}

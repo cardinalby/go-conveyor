@@ -39,7 +39,7 @@ the scheduler knows it before pulling). The default is 1 everywhere, and the sta
 always take 1 per item or child. Occupancy stores the **real** weight, never `min(w, limit)`: with a clamp, a later
 `SetLimit` raise would let other entries overbook the node. All `w` slots are freed together (`freeUnit` frees the
 whole count; pool work gives back the `grabbed.weight` it took), so every place that reads `item.occupied[k]` as a
-flag (`> 0`: "the item holds this unit") stays correct, `UnitStat.Occupied` simply counts in weight units, and
+flag (`> 0`: "the item holds this unit") stays correct, `OccupiedEvent.Occupied` simply counts in weight units, and
 `DebugUnitOccupants.InBody` reports one `Occupant` per holding item with that aggregate (never one entry per unit
 of weight: with a byte budget that would be millions of entries built under `run.mu`).
 
@@ -89,15 +89,16 @@ first `Run`, and idempotently from `newRun`.
 `conveyor` (the unexported implementation behind the `Conveyor` interface) is immutable topology shared across
 `Run` invocations — except the two atomic capacities and a fan-out node's atomic backpressure mode. All mutable
 state lives on `run`, allocated fresh per `Run`, so nothing leaks between invocations. `conveyor.currentRun` is an
-atomic pointer to the active run (nil outside a run); it backs `Stats` and lets `SetLimit` / `SetQueueSize` /
+atomic pointer to the active run (nil outside a run); it backs `DebugUnitOccupants` and lets `SetLimit` / `SetQueueSize` /
 `SetBackpressure` reach a live run.
 
 Everything below `run.mu` is guarded by it:
 
-- `occupancy[]`, `queued[]` — per unit index, windowed for `Stats`;
+- `occupancy[]`, `queued[]` — per unit index;
 - `taskQueues[]` — per-branch queue of `*taskCollection`, ordered by item age and then submission (§7);
 - `scopes[]` — the in-flight item list of each scope (0 = the root series, one per branch);
-- `inFlight`, `liveWorkers` — windowed gauges;
+- `inFlight`, `liveWorkers` — plain counters;
+- `events` — the Observer events of the current lock hold (§12);
 - the pool bookkeeping (`idle`, `spawning`, `stopCreating`, `nextItemNo`, `nextSeq`);
 - the shutdown state (`trigger`, `shutdownErr`, `drainErr`).
 
@@ -326,7 +327,7 @@ item is already finished. The caller broadcasts. Three things end a hold, whiche
 retained body may be dequeued after the same item has acquired a new hold at a later fan-out, and must not touch it.
 
 Consequences worth knowing. An item can appear in two units at once — the previous node (or its queued token) and
-the fan-out — and `DebugUnitOccupants` / `UnitStat` report it that way; with two retained fan-outs in a row an item
+the fan-out — and `DebugUnitOccupants` reports it that way; with two retained fan-outs in a row an item
 can hold two upstream tokens. Packaging decides pressure: an item that enters with one task and schedules the rest
 later releases upstream sooner than one that enters with everything. The hold's life cycle depends only on item
 state, never on the current dial, which is what makes `SetBackpressure` safe on a live conveyor (§11). No new wait
@@ -393,7 +394,7 @@ submission, so several pre-entry calls form one initial batch, the hold's branch
 before the item behind can pass the gate. A declined `TryMoveTo` never reaches it. `dropDormant(it, beforeRank)`
 discards entries for fan-outs below `beforeRank`, releasing their sources on a goroutine (as `dropCollection` does);
 `releaseBelow` calls it, and `completeItem` calls it with `math.MaxInt` right after setting `returned`. Nothing waits
-for dormant work, and it is not counted in `Stats`.
+for dormant work, and it is not reported to an Observer.
 
 ### Queue order
 
@@ -409,7 +410,7 @@ the new head. Removal is **by identity** (`dequeue`): a collection settles or is
 collection leaves the queue — `settleCollection` when exhausted, `dropCollection` when its item is canceled — go
 through `dequeue`, so each collection leaves exactly once, with one `Queued` decrement and one
 `sourceExhausted` notification to its task group. A collection is dequeued as soon as its work has all been handed out, so
-the branch's `Queued` gauge counts collections with work **not yet started**, never work merely still running; an
+the branch's queue events count collections with work **not yet started**, never work merely still running; an
 item with rounds or spawns may have several collections queued on one branch.
 
 ### Running
@@ -435,7 +436,7 @@ until then.
 - a **`Lane`** (`branch.isLane()`): a child item is created and holds the branch's start gate itself with the task's
   weight, giving it up on its first move (or at its completion, on a lane with no interior nodes). The entrance's
   limit is 1, so the weight never changes admission there (any weight is admitted alone, as every child already is);
-  it is stored so `Stats` shows it, and it does **not** carry into the child's own `MoveTo` calls — the child weighs
+  it is stored so an Observer sees it, and it does **not** carry into the child's own `MoveTo` calls — the child weighs
   itself in the interior nodes with its own `WithWeight`;
 - a **`Pool`** (otherwise): the work cannot travel, so the weight is charged to the scheduling item for the duration
   (`occupySlot`; `grabbed.weight` is what `runWork` gives back), and the callback gets a cached non-movable context
@@ -732,19 +733,43 @@ admission. An unknown value is stored as `BackpressureBalanced`.
 
 ## 12. Observability
 
-`windowedInt` is a value plus the min/max it has reached since the window was last reset. Every mutation goes
-through `add`, so the window is always accurate; `Stats` copies and resets it under the lock. This makes the gauges
-transient-accurate for a timer-driven reader, at the cost of assuming a **single consumer** — concurrent readers
-would split the window between them.
+Observability is push-only: an `Observer` (a struct of optional hooks, merged from every `WithObserver` option into
+one hook list per event kind at `New`). There is no pull API; `DebugUnitOccupants` is the only point-in-time read.
 
-There is deliberately **no push/observer model**: state mutates under `run.mu` on every enter/exit and task
-start/finish, so invoking a user callback there would either hold the lock across user code or need an async
-fan-out.
+State mutates under `run.mu`, and user code must not run there (re-entry would deadlock, a slow hook would stop the
+run). So an event is **recorded under the lock and delivered after it**:
+
+- every counter change goes through one funnel in observer.go (`addOccupied` / `addReleased` / `addQueued` /
+  `addInFlight` / `addWorkers`), which appends a compact `obsEvent` to `run.events` if a hook wants that kind. With
+  no observer this is a nil check;
+- every release of `mu` goes through `run.unlock`, which takes the buffer, unlocks, and calls the hooks on the same
+  goroutine. Buffers are pooled, so recording an event allocates nothing (the only allocation is `item.since`, once
+  per item or lane child, when a `Released` hook is set);
+- `sync.Cond.Wait` releases `mu` by itself, so every wait goes through `run.wait`: with pending events it delivers
+  them (`run.flush`) and returns without waiting, like a spurious wake-up (every caller re-checks its condition in
+  a loop). `flush` and `runDefers` take `mu` again in a defer, so a hook panic unwinds into callers that still hold
+  the lock;
+- a goroutine must not deliver while the pool counts it as standing by (`idle` or `spawning`): a slow hook would
+  keep the other workers from creating items. So a worker is counted live in `spawnWorker`, and its start event is
+  delivered by the spawner — the worker that just created an item — not by the new worker.
+
+So a goroutine delivers exactly its own events, in order, and holds no lock while it does. Events of different
+goroutines are not ordered against each other. To make that harmless, each event carries the change **and** the
+level read under the lock: the sum of changes and the max of levels are exact in any order. Durations come from the
+run's clock (`obsNow`, read only when some hook takes a duration): `item.since[unit]` and `grabbed.since` are the
+start of `Held`, `taskCollection.queuedSince` and the `waitFrom` of `enterUnit` the start of `Waited`.
+
+No event may be lost — a consumer's sums would stay wrong forever — so there is no drop path, and `observers.deliver`
+finishes the batch for the remaining hooks when one panics or calls `runtime.Goexit`, then re-panics with the first
+value. `run.delivering`
+counts deliveries in progress (incremented under `mu`), and `Run` waits for it to reach 0 (`waitDelivered`) after its
+workers are gone, when nothing can record any more: every event has reached the hooks when `Run` returns, and the
+sums are back at 0.
 
 A branch's backlog reuses `run.queued`, the same counter a stage's waiting room uses, counting **collections** not
 fully handed out — one per `Schedule` call that touched the branch, so an item may count several times (§7). The
 fan-out's occupancy counts items inside, including empty-body visits and items whose leave failed. Under `Balanced`
-or `Strict` a node's occupancy (or its `Queued` gauge) also counts the token an item already admitted to the next
+or `Strict` a node's occupancy (or its queue count) also counts the token an item already admitted to the next
 fan-out still holds (§6); held tokens are not reported as a separate figure, and dormant work is not reported at all. Nothing else is
 shared: the admission side (`canEnterQueue` / `takeQueue` / `item.queuedAt`) is never reached for a branch's start
 gate, because work is born there rather than moving to it.
@@ -849,6 +874,8 @@ downstream exclusive stage re-serializes the results.
 - **Expired callbacks are detected per task group.** The runtime cannot tell one collection's callbacks apart (one
   context per collection), so a goroutine that outlives its task is detected only once the whole task group has
   finished.
-- **A `Stats` read resets the windows**, so there can be only one consumer.
+- **Observer events of different goroutines are not ordered.** Each event carries the change and the level, so
+  sums and peaks are exact, but a consumer cannot rebuild a global order of events.
+- **A slow Observer hook slows the goroutine that called it**, and by the ordering rule the items behind that item.
 - **Not all topologies are expressible**: windowing, feedback loops and splits without a join are outside the
   model, which always describes the path of one item.

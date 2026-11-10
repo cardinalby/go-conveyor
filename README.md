@@ -141,7 +141,7 @@ You still have a **single function** that processes a single batch, but the Conv
      - new items are not spawned
    - [Drain timeout](https://pkg.go.dev/github.com/cardinalby/go-conveyor#WithDrainTimeout): cancel the remaining items after a timeout
    - [UntilShutdown](https://pkg.go.dev/github.com/cardinalby/go-conveyor#UntilShutdown): drop items that have not started side effects yet
-8. Pull-based [observability](https://pkg.go.dev/github.com/cardinalby/go-conveyor#Conveyor.Stats)
+8. [Observability](https://pkg.go.dev/github.com/cardinalby/go-conveyor#Observer): occupancy, queue and timing events for every node
 
 ## Cons
 - New paradigm and API to learn

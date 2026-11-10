@@ -209,7 +209,7 @@ func TestDeferCountsAgainstItemLimit(t *testing.T) {
 	runNOK(t, c, 2, func(ctx context.Context, no int64) error {
 		rec.add("start-%d", no)
 		c.Defer(ctx, func(error) {
-			inFlight.Store(int64(c.Stats().InFlight.Last))
+			inFlight.Store(int64(inFlightOf(c)))
 			rec.add("defer-%d", no)
 		})
 		return nil

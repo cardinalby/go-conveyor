@@ -75,7 +75,7 @@ type FanOut interface {
 	// nothing runs until the item enters. All prepared calls together form the initial batch (see
 	// FanOutBackpressure). Prepared work is discarded without running if the item passes the fan-out without entering
 	// or returns, and once a canceled item calls a node method or returns; a declined TryMoveTo keeps it. Prepared
-	// work does not appear in Stats.
+	// work does not appear in Observer events.
 	//
 	// Preparing the work and then entering lets it start as part of the entry:
 	//
@@ -254,7 +254,7 @@ func (f *fanOut) MoveTo(ctx context.Context, opts ...MoveOption) error {
 	if err != nil {
 		return fmt.Errorf("move to %s: %w", f, err)
 	}
-	defer r.mu.Unlock()
+	defer r.unlock()
 	r.checkEnterOrder(it, f.node) // panics on backward / repeat entry (misuse)
 	// Enter the node without publishing its rank (the door): the items behind must not enqueue onto these branches
 	// until this item has — the activation of its prepared work (below, in the same lock hold), its first Schedule,
@@ -275,7 +275,7 @@ func (f *fanOut) TryMoveTo(ctx context.Context, opts ...MoveOption) (entered boo
 	if err != nil {
 		return false, fmt.Errorf("try move to %s: %w", f, err)
 	}
-	defer r.mu.Unlock()
+	defer r.unlock()
 	r.checkEnterOrder(it, f.node) // panics on backward / repeat entry (misuse)
 	// publish == false for the same reason as in MoveTo: the door stays closed until this item schedules.
 	entered, err = r.tryEnterUnit(it, f.node, false, cfg.weight)
@@ -298,7 +298,7 @@ func (f *fanOut) Schedule(ctx context.Context, tasks ...Task) error {
 	}
 	r := it.run
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	// A finished caller's context is stale: the item itself, or, for a pool's work, the task group it belongs to. A
 	// lane child whose callback has returned is over for its own code even while its background work keeps it
 	// unfinished: its lifetime is judged before its work would be charged to the parent's task group. (Its own-body
@@ -370,7 +370,7 @@ func (f *fanOut) Wait(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("wait at %s: %w", f, err)
 	}
-	defer r.mu.Unlock()
+	defer r.unlock()
 	w := f.openBody(it, "wait")
 	// A body that is idle when the wait is canceled is still joined: its outcome is settled. A clean one leaves the
 	// cancellation cause as the answer, so a canceled item never gets nil.
@@ -406,7 +406,7 @@ func (f *fanOut) Retain(ctx context.Context) TaskGroup {
 		// No item to charge: hand back a standalone finished task group carrying the reason.
 		return standaloneTaskGroup(fmt.Errorf("retain %s: %w", f, err))
 	}
-	defer r.mu.Unlock()
+	defer r.unlock()
 	// The body state, not occupancy, says whether there is work to hand over, so the diagnostic is the same whether
 	// the item still stands here (a retained task group holding the slot, a failed leave) or has moved on.
 	switch it.body[f.node.index] {

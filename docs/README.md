@@ -9,7 +9,7 @@
 1. [Stages](guide/1_stages.md): several items at once, waiting rooms, weights
 2. [Fan-out](guide/2_fan-out.md): parallel tasks on pools and lanes, task errors
 3. [Shutdown](guide/3_shutdown.md): what happens to items in flight, what `Run` returns
-4. [Observability](guide/4_observability.md): `Stats` and what to alert on
+4. [Observability](guide/4_observability.md): `Observer` and what to alert on
 
 ## Patterns
 

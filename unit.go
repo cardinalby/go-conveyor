@@ -51,7 +51,7 @@ const (
 )
 
 // unitOwner is the user-facing thing a unit belongs to (a Stage, a FanOut, a Branch, or the conveyor itself). It
-// supplies the name used in Stats and in error messages.
+// supplies the name used in Observer events and in error messages.
 type unitOwner interface {
 	fmt.Stringer
 }
@@ -120,8 +120,20 @@ func (u *unit) queueName() string { return u.owner.String() + ".queue" }
 // whether or not a queue exists, and no other unit of the scope ever holds it.
 func (u *unit) queueRank() int { return u.rank - 1 }
 
+// handle returns the public handle for this unit: the Stage, FanOut or Branch that owns it (or the start-stage
+// handle), so an event or an error can be matched back to what the caller built.
+func (u *unit) handle() Unit {
+	if b, ok := u.owner.(*branch); ok {
+		return b.handle
+	}
+	if h, ok := u.owner.(Unit); ok {
+		return h
+	}
+	return startHandle{u} // the implicit start stage, whose owner is not a public handle
+}
+
 // Unit is a handle to something with capacity: a Stage, a FanOut, a Branch (Pool or Lane), or Conveyor.StartingStage.
-// It names the node in Stats and in error messages.
+// It names the node in Observer events and in error messages.
 type Unit interface {
 	fmt.Stringer
 	// unit returns the backing capacity unit. It seals the interface: only this package can implement Unit.
@@ -146,7 +158,7 @@ func newNodeConfig(opts []NodeOption) nodeConfig {
 	return cfg
 }
 
-// WithName names a node, so it shows up by that name in Stats and in error messages. An unnamed node falls back to
+// WithName names a node, so it shows up by that name in Observer events and in error messages. An unnamed node falls back to
 // a positional name that shifts when the topology changes around it.
 func WithName(name string) NodeOption { return nameOption(name) }
 

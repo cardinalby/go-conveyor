@@ -21,16 +21,25 @@ type run struct {
 	// cond is broadcast (never signaled) on every state mutation: waiters block on different conditions, so a
 	// targeted wake is not possible and all of them must re-check. This is O(waiters) wake-ups per event.
 	cond       *sync.Cond
-	occupancy  []windowedInt       // slots of the node itself in use per unit index, windowed for Stats
-	queued     []windowedInt       // items waiting in front of the node, per unit index (see unit.queueSize)
+	occupancy  []int               // slots of the node itself in use per unit index
+	queued     []int               // items waiting in front of the node, per unit index (see unit.queueSize)
 	taskQueues [][]*taskCollection // per-branch FIFO queues (by unit index) of items' task collections, in item order
 	scopes     []scopeList         // in-flight items per scope (0 = the root series, one per branch)
 
-	// occupancy (per unit), inFlight and liveWorkers each carry their own min/max window since the last Stats
-	// read; Stats reports and resets it (see windowedInt / Stats), capturing transients a point-in-time sample
-	// would miss. All guarded by mu.
-	inFlight    windowedInt
-	liveWorkers windowedInt
+	inFlight    int // root items in flight, until their Defer functions return (see SetItemLimit)
+	liveWorkers int // worker goroutines alive for root items
+
+	// obs is the conveyor's merged observers, nil if it has none. Every change of the counters above is recorded for
+	// them in events, under mu, and delivered when the lock is released (see unlock in observer.go).
+	obs    *observers
+	events *eventBuf // the events of the current lock hold; nil if none
+	// obsBase is the origin of the event clock (see obsNow).
+	obsBase time.Time
+	// delivering counts the event deliveries in progress, and draining says Run waits for them to end: a delivery
+	// that brings the count to 0 then signals deliveredCh (see waitDelivered).
+	delivering  atomic.Int64
+	draining    atomic.Bool
+	deliveredCh chan struct{}
 
 	nextItemNo int64 // last number assigned to a root item this run; a child inherits its parent's (see item.no)
 	nextSeq    int64 // last creation sequence number handed to any item of this run, root or child (see item.seq)
@@ -102,11 +111,12 @@ func (c *conveyor) Run(ctx context.Context, itemProcessor ItemProcessor) error {
 
 	r.mu.Lock()
 	r.spawnWorker() // the pool grows on demand from here (see acquireItem)
-	r.mu.Unlock()
+	r.unlock()
 	r.workers.Wait()
 
 	close(stopWatch)
 	<-watcherDone
+	r.waitDelivered() // every event has reached the observers when Run returns
 
 	return r.result(ctx)
 }
@@ -116,7 +126,7 @@ func (c *conveyor) Run(ctx context.Context, itemProcessor ItemProcessor) error {
 // Run context was never canceled and nothing failed.
 func (r *run) result(ctx context.Context) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	if ie, ok := r.trigger.(*itemError); ok {
 		// A copy: items keep ie as their cancellation cause and must not see the run-level data.
 		return &itemError{unit: ie.unit, err: ie.err, drain: r.drainErr}
@@ -199,13 +209,13 @@ func (r *run) watchShutdown(ctx context.Context, stopWatch <-chan struct{}, done
 		r.mu.Lock()
 		// Run joins this watcher only after the items have finished, so a drain context that is done with or after them
 		// (always, if it was born done) must not count as an overrun.
-		if r.inFlight.val > 0 {
+		if r.inFlight > 0 {
 			if r.drainErr == nil { // an item failure that came first is kept
 				r.drainErr = context.Cause(drainCtx)
 			}
 			r.cancelInFlight() // the items outlived the drain timeout
 		}
-		r.mu.Unlock()
+		r.unlock()
 	case <-stopWatch:
 	}
 }
@@ -216,7 +226,7 @@ func (r *run) beginShutdown(cause error) {
 	r.mu.Lock()
 	r.markShutdownLocked(cause)
 	r.cond.Broadcast()
-	r.mu.Unlock()
+	r.unlock()
 }
 
 // markShutdownLocked records that shutdown has begun: it stops new items from being created, cancels the
@@ -252,7 +262,7 @@ func (r *run) cancelInFlight() {
 // RunError.DrainError instead).
 func (r *run) shutdownCause() (time.Time, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	if ie, ok := r.trigger.(*itemError); ok {
 		return r.shutdownAt, ie.err
 	}
@@ -277,22 +287,24 @@ func (r *run) itemUnit(it *item) Unit {
 }
 
 // spawnWorker starts one worker goroutine. Workers self-propagate via acquireItem, so the pool grows to match the
-// number of in-flight items. The worker maintains the live-worker count itself (under mu). Caller holds mu (so the
-// spawning count and the decision that led here are one atomic step).
+// number of in-flight items. Caller holds mu (so the spawning count and the decision that led here are one atomic
+// step).
+//
+// The worker is counted live here, not when it arrives, so its start event is delivered by the caller: the worker
+// that has just created an item. A new worker that delivered its own start event would stand in the hook while still
+// counted as standing by, and a slow hook would keep every other worker from creating items.
 func (r *run) spawnWorker() {
 	r.spawning++
+	r.addWorkers(1)
 	r.workers.Add(1)
 	go r.worker()
 }
 
 func (r *run) worker() {
-	r.mu.Lock()
-	r.liveWorkers.add(1)
-	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
-		r.liveWorkers.add(-1)
-		r.mu.Unlock()
+		r.addWorkers(-1)
+		r.unlock()
 		r.workers.Done()
 	}()
 	// arrived tells acquireItem to clear this worker's spawning reservation; only its first call does, since from
@@ -318,7 +330,7 @@ func (r *run) worker() {
 // own spawning reservation is cleared.
 func (r *run) acquireItem(arrived bool) *item {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	if arrived {
 		r.spawning--
 	}
@@ -337,7 +349,7 @@ func (r *run) acquireItem(arrived bool) *item {
 			return nil // a worker is already standing by for the start stage; this one retires
 		}
 		r.idle++
-		r.cond.Wait()
+		r.wait()
 		r.idle--
 	}
 }
@@ -353,7 +365,7 @@ func (r *run) acquireItem(arrived bool) *item {
 // abort cascade), so no later item gets past it.
 func (r *run) completeItem(it *item, procErr error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	procErr = it.asAbort(procErr)
 	it.returned = true
 	r.dropDormant(it, math.MaxInt) // work prepared for a fan-out never entered: nothing waits for it
@@ -377,7 +389,7 @@ func (r *run) completeItem(it *item, procErr error) {
 	}
 	// Join all outstanding background work before releasing slots.
 	for it.hasLiveTaskGroups() {
-		r.cond.Wait()
+		r.wait()
 	}
 
 	// Work that failed during the join has reported itself already; an abort found only now still cascades. Before
@@ -395,7 +407,7 @@ func (r *run) completeItem(it *item, procErr error) {
 		if len(it.defers) > 0 {
 			r.runDefers(it, effErr)
 		}
-		r.inFlight.add(-1) // only now: SetItemLimit counts the item until its Defer functions return
+		r.addInFlight(it, -1, effErr) // only now: SetItemLimit counts the item until its Defer functions return
 	}
 	r.cond.Broadcast()
 }
@@ -408,8 +420,8 @@ func (r *run) runDefers(it *item, err error) {
 	fns := it.defers
 	it.defers = nil
 	r.cond.Broadcast()
-	r.mu.Unlock()
-	defer r.mu.Lock()
+	defer r.mu.Lock() // registered first: also taken again when a hook panics in the delivery below
+	r.unlock()
 	for _, fn := range fns {
 		defer fn(err)
 	}

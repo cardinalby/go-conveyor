@@ -29,7 +29,7 @@ func occupantsOf(t *testing.T, list []UnitOccupants, u Unit) UnitOccupants {
 	return UnitOccupants{}
 }
 
-// TestDebugUnitOccupantsNilOutsideRun: like Stats, DebugUnitOccupants reports nothing outside a run.
+// TestDebugUnitOccupantsNilOutsideRun: DebugUnitOccupants reports nothing outside a run.
 func TestDebugUnitOccupantsNilOutsideRun(t *testing.T) {
 	c := New()
 	c.AddStage(WithName("s"))
@@ -43,8 +43,8 @@ func TestDebugUnitOccupantsNilOutsideRun(t *testing.T) {
 	}
 }
 
-// TestDebugUnitOccupantsOneEntryPerNodeAndBranch mirrors TestStatsOneEntryPerNodeAndBranch: one entry per node and per
-// lane, in creation order, matching Stats' own shape.
+// TestDebugUnitOccupantsOneEntryPerNodeAndBranch: one entry per node and per
+// lane, in creation order.
 func TestDebugUnitOccupantsOneEntryPerNodeAndBranch(t *testing.T) {
 	c := New()
 	s1 := c.AddStage(WithName("s1")).SetQueueSize(2)
@@ -118,7 +118,7 @@ func TestDebugUnitOccupantsStartingStage(t *testing.T) {
 	}
 }
 
-// TestDebugUnitOccupantsBodyAndQueueOrder mirrors TestStatsSeparatesNodeAndQueueOccupancy's setup, but checks item
+// TestDebugUnitOccupantsBodyAndQueueOrder uses the setup of TestObserverSeparatesNodeAndQueue, but checks item
 // identity rather than counts: the item running s2's code, and the two behind it in FIFO order in its waiting room.
 func TestDebugUnitOccupantsBodyAndQueueOrder(t *testing.T) {
 	c := New()
@@ -135,7 +135,7 @@ func TestDebugUnitOccupantsBodyAndQueueOrder(t *testing.T) {
 	go func() {
 		defer close(sampled)
 		waitFor(t, "s2 busy with a full queue behind it", func() bool {
-			return occupancyOf(c, s2) == 1 && queuedOf(c, s2) == 2
+			return occupancyOf(c, s2) == 1 && queueOccupancy(c, s2) == 2
 		})
 		got = c.DebugUnitOccupants()
 		close(release)
@@ -206,7 +206,7 @@ func TestDebugUnitOccupantsSharedStageOrder(t *testing.T) {
 	}
 }
 
-// TestDebugUnitOccupantsPoolBodyAndQueue mirrors TestStatsReportsPoolBacklog's setup, but checks item identity: the
+// TestDebugUnitOccupantsPoolBodyAndQueue uses the setup of TestObserverReportsPoolBacklog, but checks item identity: the
 // item whose task is running on the lane, and the two behind it whose batches are queued, in FIFO order. Each
 // queued item contributes one entry (one scheduled batch), matching how the lane's Queued gauge counts.
 func TestDebugUnitOccupantsPoolBodyAndQueue(t *testing.T) {
@@ -225,11 +225,11 @@ func TestDebugUnitOccupantsPoolBodyAndQueue(t *testing.T) {
 	go func() {
 		defer close(sampled)
 		waitFor(t, "one item's work running with two queued behind it", func() bool {
-			return occupancyOf(c, pool) == 1 && queuedOf(c, pool) == 2
+			return occupancyOf(c, pool) == 1 && queueOccupancy(c, pool) == 2
 		})
 		got = c.DebugUnitOccupants()
 		close(release)
-		waitFor(t, "the backlog to drain", func() bool { return queuedOf(c, pool) == 0 })
+		waitFor(t, "the backlog to drain", func() bool { return queueOccupancy(c, pool) == 0 })
 		cancel()
 	}()
 

@@ -61,7 +61,7 @@ func TestWeightedPoolTasksShareTheLimit(t *testing.T) {
 		if cur := g.current(); cur != 2 {
 			t.Errorf("%d tasks of weight 2 run in a pool of limit 4, want 2", cur)
 		}
-		if got := queuedOf(c, pool); got != 1 {
+		if got := queueOccupancy(c, pool); got != 1 {
 			t.Errorf("pool Queued = %d, want 1: the third task is still waiting", got)
 		}
 		close(release)
@@ -77,15 +77,14 @@ func TestWeightedPoolTasksShareTheLimit(t *testing.T) {
 }
 
 // TestWeightHeavierThanPoolLimitRunsAlone: a task heavier than the pool's limit is admitted when the pool is empty and
-// keeps everything else out until it is done; Stats reports its real weight, over the limit.
+// keeps everything else out until it is done; the Observer reports its real weight, over the limit.
 func TestWeightHeavierThanPoolLimitRunsAlone(t *testing.T) {
-	c := New()
+	c, rec := newObserved()
 	fo := c.AddFanOut(WithName("fo"))
 	pool := fo.AddPool(WithName("pool")).SetLimit(2)
 
 	releaseHeavy, releaseLight := make(chan struct{}), make(chan struct{})
 	heavy, light := &gauge{}, &gauge{}
-	var stats Stats
 	err := runOnce(t, c, func(ctx context.Context) error {
 		err := fo.MoveTo(ctx)
 		if err == nil {
@@ -105,7 +104,6 @@ func TestWeightHeavierThanPoolLimitRunsAlone(t *testing.T) {
 		if light.current() != 0 {
 			t.Error("the light task started next to a task heavier than the limit")
 		}
-		stats = c.Stats()
 		close(releaseHeavy)
 		waitFor(t, "the light task to run once the pool is empty", func() bool { return light.current() == 1 })
 		close(releaseLight)
@@ -115,8 +113,8 @@ func TestWeightHeavierThanPoolLimitRunsAlone(t *testing.T) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("run failed: %v", err)
 	}
-	if e := statOf(t, stats, pool); e.Occupied.Last != 5 || e.Limit != 2 {
-		t.Fatalf("pool: Occupied.Last=%d Limit=%d, want 5 and 2 — weight units", e.Occupied.Last, e.Limit)
+	if peak := rec.occ(pool).peak; peak != 5 || pool.Limit() != 2 {
+		t.Fatalf("pool: observed peak=%d Limit=%d, want 5 and 2 — weight units", peak, pool.Limit())
 	}
 }
 
@@ -146,7 +144,7 @@ func TestWeightedPoolKeepsItemOrderAtTheHead(t *testing.T) {
 		<-scheduled
 		waitFor(t, "A to run", func() bool { return len(starts.all()) >= 1 })
 		// A (weight 1) runs; H (weight 3) does not fit next to it, and L (weight 1) must not pass H although it would.
-		if occ, queued := occupancyOf(c, pool), queuedOf(c, pool); occ != 1 || queued != 2 {
+		if occ, queued := occupancyOf(c, pool), queueOccupancy(c, pool); occ != 1 || queued != 2 {
 			t.Errorf("pool occupancy=%d queued=%d while A runs, want 1 and 2: H and L must both wait", occ, queued)
 		}
 		if got := starts.all(); !slices.Equal(got, []string{"A"}) {
@@ -307,14 +305,13 @@ func TestWeightedMoveToSharesTheStageLimit(t *testing.T) {
 }
 
 // TestWeightHeavierThanStageLimitIsAdmittedAlone: an item heavier than the stage's limit enters an empty stage and
-// keeps the next item out until it leaves; Stats and DebugUnitOccupants report the real weight.
+// keeps the next item out until it leaves; the Observer and DebugUnitOccupants report the real weight.
 func TestWeightHeavierThanStageLimitIsAdmittedAlone(t *testing.T) {
-	c := New()
+	c, rec := newObserved()
 	s := c.AddStage(WithName("s")).SetLimit(2)
 
 	release := make(chan struct{})
 	sampled := make(chan struct{})
-	var stats Stats
 	var occupants []UnitOccupants
 	go func() {
 		defer close(sampled)
@@ -323,7 +320,6 @@ func TestWeightHeavierThanStageLimitIsAdmittedAlone(t *testing.T) {
 			t.Errorf("s occupancy = %d, want the item's full weight 5", occ)
 		}
 		waitFor(t, "item 2 to wait at the door of s", func() bool { return parkedOf(c) == 1 })
-		stats = c.Stats()
 		occupants = c.DebugUnitOccupants()
 		close(release)
 	}()
@@ -345,8 +341,8 @@ func TestWeightHeavierThanStageLimitIsAdmittedAlone(t *testing.T) {
 	})
 	<-sampled
 
-	if e := statOf(t, stats, s); e.Occupied.Last != 5 || e.Limit != 2 {
-		t.Fatalf("s: Occupied.Last=%d Limit=%d, want 5 and 2 — weight units", e.Occupied.Last, e.Limit)
+	if peak := rec.occ(s).peak; peak != 5 || s.Limit() != 2 {
+		t.Fatalf("s: observed peak=%d Limit=%d, want 5 and 2 — weight units", peak, s.Limit())
 	}
 	for _, o := range occupants {
 		if o.Unit == Unit(s) {
@@ -640,17 +636,16 @@ func TestWeightedMoveToFanOut(t *testing.T) {
 	})
 }
 
-// TestWeightedLaneTask: a weighted lane task runs like any other. Its weight is stored at the lane's entrance — Stats
-// shows it against the entrance's limit of 1 — and does not carry into the child's own moves.
+// TestWeightedLaneTask: a weighted lane task runs like any other. Its weight is stored at the lane's entrance — the
+// Observer shows it against the entrance's limit of 1 — and does not carry into the child's own moves.
 func TestWeightedLaneTask(t *testing.T) {
-	c := New()
+	c, rec := newObserved()
 	fo := c.AddFanOut(WithName("fo"))
 	lane := fo.AddLane(WithName("lane"))
 	in := lane.AddStage(WithName("in")).SetLimit(2)
 
 	releaseEntrance, releaseIn := make(chan struct{}), make(chan struct{})
 	entrance, inside := &gauge{}, &gauge{}
-	var stats Stats
 	err := runOnce(t, c, func(ctx context.Context) error {
 		err := fo.MoveTo(ctx)
 		if err == nil {
@@ -669,7 +664,6 @@ func TestWeightedLaneTask(t *testing.T) {
 		}
 		w := fo.Retain(ctx)
 		waitFor(t, "the first child to run in the entrance", func() bool { return entrance.current() == 1 })
-		stats = c.Stats()
 		close(releaseEntrance)
 		// With limit 2, both children fit in `in` only if the lane task's weight did not follow them there.
 		waitFor(t, "both children to be inside in", func() bool { return inside.current() == 2 })
@@ -683,9 +677,9 @@ func TestWeightedLaneTask(t *testing.T) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("run failed: %v", err)
 	}
-	if e := statOf(t, stats, lane); e.Occupied.Last != 5 || e.Limit != 1 {
-		t.Fatalf("lane: Occupied.Last=%d Limit=%d, want 5 and 1 — the stored weight over the entrance's limit",
-			e.Occupied.Last, e.Limit)
+	if peak := rec.occ(lane).peak; peak != 5 || lane.unit().limit.Load() != 1 {
+		t.Fatalf("lane: observed peak=%d Limit=%d, want 5 and 1 — the stored weight over the entrance's limit",
+			peak, lane.unit().limit.Load())
 	}
 	if peak, entries := inside.snapshot(); peak != 2 || entries != 2 {
 		t.Fatalf("in: peak=%d entries=%d, want 2 and 2", peak, entries)

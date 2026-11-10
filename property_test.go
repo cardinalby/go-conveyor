@@ -161,6 +161,7 @@ type propJitter struct {
 // propTopology is a generated conveyor plus everything the invariants are checked against.
 type propTopology struct {
 	c       Conveyor
+	rec     *obsRec
 	seed    int64
 	nodes   []propNode
 	commit  Stage
@@ -175,7 +176,7 @@ type propTopology struct {
 	ran         atomic.Int64 // pieces that actually ran
 
 	// run is the live run, captured through implOf by the first item to be processed, so the leak check can inspect
-	// its counters after Run returned (Stats is the zero value by then).
+	// its counters after Run returned (the conveyor has no current run by then).
 	run atomic.Pointer[run]
 	// taskGroups collects every task group the scenario retained, root and interior alike; all must be finished after
 	// the run.
@@ -249,7 +250,8 @@ func (top *propTopology) newGauge(name string, limit int) *propGauge {
 // buildPropTopology draws a small random topology: 2-6 root nodes (stages with optional queues, or fan-outs with
 // 1-3 lanes, some of which have interior nodes of their own), always ending in an exclusive commit stage.
 func buildPropTopology(rnd *rand.Rand, seed int64) *propTopology {
-	top := &propTopology{c: New(), seed: seed}
+	top := &propTopology{seed: seed}
+	top.c, top.rec = newObserved()
 	for i, n := 0, 2+rnd.Intn(5); i < n; i++ {
 		if rnd.Intn(2) == 0 {
 			name := fmt.Sprintf("stage%d", i)
@@ -669,27 +671,28 @@ func (top *propTopology) assertTaskGroupsFinished(t *testing.T) {
 	}
 }
 
-// assertNoLeaks pins the NO LEAKS invariant: the run state is gone (Stats reports the zero value once the run is
-// over), the captured run holds no occupancy, no queued item and no queued work anywhere, and the goroutines the run
-// spawned are gone too.
+// assertNoLeaks pins the NO LEAKS invariant: the run state is gone, the Observer's sums are back at 0, the captured
+// run holds no occupancy, no queued item and no queued work anywhere, and the goroutines the run spawned are gone
+// too.
 func (top *propTopology) assertNoLeaks(t *testing.T, baseGoroutines int) {
 	t.Helper()
-	if s := top.c.Stats(); len(s.Units) != 0 || s.InFlight != (Gauge{}) || s.LiveWorkers != (Gauge{}) {
-		t.Errorf("seed %d: Stats after the run = %+v, want the zero Stats", top.seed, s)
+	if implOf(top.c).currentRun.Load() != nil {
+		t.Errorf("seed %d: the conveyor still has a current run after Run returned", top.seed)
 	}
+	top.rec.assertBalanced(t)
 	if r := top.run.Load(); r == nil {
 		t.Errorf("seed %d: no run was captured; the occupancy check tested nothing", top.seed)
 	} else {
 		r.mu.Lock()
 		for j, u := range r.conveyor.units {
-			if occ := r.occupancy[j].val; occ != 0 {
+			if occ := r.occupancy[j]; occ != 0 {
 				t.Errorf("seed %d: %s still holds %d occupants after the run", top.seed, u, occ)
 			}
-			if q, work := r.queued[j].val, len(r.taskQueues[j]); q != 0 || work != 0 {
+			if q, work := r.queued[j], len(r.taskQueues[j]); q != 0 || work != 0 {
 				t.Errorf("seed %d: %s still has %d queued and %d collections after the run", top.seed, u, q, work)
 			}
 		}
-		if n := r.inFlight.val; n != 0 {
+		if n := r.inFlight; n != 0 {
 			t.Errorf("seed %d: %d items still in flight after the run", top.seed, n)
 		}
 		r.mu.Unlock()

@@ -2,6 +2,7 @@ package conveyor
 
 import (
 	"context"
+	"time"
 )
 
 // item identifies one journey through a series and tracks its position and its outstanding background work. Both
@@ -46,6 +47,11 @@ type item struct {
 	// node stays "entered once ever" even after the item leaves it. Waiting in front of a node does not count as
 	// entering it (see run.takeQueue).
 	entered []bool
+	// since[k] is when this item took its weight in unit k (see run.addOccupied): the start of the Held of its
+	// ReleasedEvent. nil unless an Observer wants that event.
+	since []time.Duration
+	// startedAt is when a root item was created, for ItemDoneEvent.Duration.
+	startedAt time.Duration
 	// body[k] is this item's body state at fan-out k (by unit index): where the item stands with the work it may add
 	// there through its own path. bodyNone for every unit that is not a fan-out the item has entered. See bodyState.
 	body []bodyState

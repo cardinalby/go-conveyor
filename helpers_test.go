@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -334,7 +335,7 @@ func occupancyOf(c Conveyor, u Unit) int {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.occupancy[u.unit().index].val
+	return r.occupancy[u.unit().index]
 }
 
 // parkedOf reports how many callers are blocked in waitUntil, for tests that must cancel or fail only once a wait has
@@ -349,14 +350,149 @@ func parkedOf(c Conveyor) int {
 	return r.parked
 }
 
-// unitStatByName finds a Stats entry by node name.
-func unitStatByName(s Stats, name string) (UnitStat, bool) {
-	for _, u := range s.Units {
-		if u.Unit.String() == name {
-			return u, true
+// inFlightOf reports how many root items are in flight now.
+func inFlightOf(c Conveyor) int {
+	r := implOf(c).currentRun.Load()
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inFlight
+}
+
+// liveWorkers reports the current size of the worker pool.
+func liveWorkers(c Conveyor) int {
+	r := implOf(c).currentRun.Load()
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.liveWorkers
+}
+
+// obsGauge is what an Observer consumer can keep of one counter in any delivery order: the sum of the changes and
+// the largest level.
+type obsGauge struct {
+	cur, peak int
+}
+
+func (g *obsGauge) add(delta, level int) {
+	g.cur += delta
+	g.peak = max(g.peak, level)
+}
+
+// obsRec is a test Observer that keeps an obsGauge per counter and counts the events.
+type obsRec struct {
+	mu       sync.Mutex
+	inFlight obsGauge
+	workers  obsGauge
+	occupied map[Unit]*obsGauge
+	queued   map[Unit]*obsGauge
+	events   int
+}
+
+// newObserved is New with an obsRec attached.
+func newObserved(opts ...Option) (Conveyor, *obsRec) {
+	rec := &obsRec{occupied: map[Unit]*obsGauge{}, queued: map[Unit]*obsGauge{}}
+	return New(append(opts, WithObserver(rec.observer()))...), rec
+}
+
+func (o *obsRec) observer() Observer {
+	unitGauge := func(m map[Unit]*obsGauge, u Unit) *obsGauge {
+		g := m[u]
+		if g == nil {
+			g = &obsGauge{}
+			m[u] = g
+		}
+		return g
+	}
+	locked := func(fn func()) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		o.events++
+		fn()
+	}
+	return Observer{
+		ItemStarted: func(e ItemStartedEvent) { locked(func() { o.inFlight.add(1, e.InFlight) }) },
+		ItemDone:    func(e ItemDoneEvent) { locked(func() { o.inFlight.add(-1, e.InFlight) }) },
+		Queued:      func(e QueueEvent) { locked(func() { unitGauge(o.queued, e.Unit).add(1, e.Queued) }) },
+		Dequeued:    func(e QueueEvent) { locked(func() { unitGauge(o.queued, e.Unit).add(-1, e.Queued) }) },
+		Occupied: func(e OccupiedEvent) {
+			locked(func() { unitGauge(o.occupied, e.Unit).add(e.Weight, e.Occupied) })
+		},
+		Released: func(e ReleasedEvent) {
+			locked(func() { unitGauge(o.occupied, e.Unit).add(-e.Weight, e.Occupied) })
+		},
+		WorkersChanged: func(e WorkersEvent) { locked(func() { o.workers.add(e.Delta, e.Live) }) },
+	}
+}
+
+// occ / queue / flight / live read one gauge (the zero gauge for a unit with no events).
+func (o *obsRec) occ(u Unit) obsGauge {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if g := o.occupied[u]; g != nil {
+		return *g
+	}
+	return obsGauge{}
+}
+
+func (o *obsRec) queue(u Unit) obsGauge {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if g := o.queued[u]; g != nil {
+		return *g
+	}
+	return obsGauge{}
+}
+
+func (o *obsRec) flight() obsGauge {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.inFlight
+}
+
+func (o *obsRec) live() obsGauge {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.workers
+}
+
+// occupiedUnits lists the names of the units that reported occupancy, sorted.
+func (o *obsRec) occupiedUnits() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	names := make([]string, 0, len(o.occupied))
+	for u := range o.occupied {
+		names = append(names, u.String())
+	}
+	slices.Sort(names)
+	return names
+}
+
+// assertBalanced checks what Run promises an Observer once it has returned: events came, and every sum is back at 0.
+func (o *obsRec) assertBalanced(t *testing.T) {
+	t.Helper()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.events == 0 {
+		t.Errorf("the observer got no events")
+	}
+	if o.inFlight.cur != 0 || o.workers.cur != 0 {
+		t.Errorf("after the run: in flight %d, workers %d, want 0 and 0", o.inFlight.cur, o.workers.cur)
+	}
+	for u, g := range o.occupied {
+		if g.cur != 0 {
+			t.Errorf("after the run: %s still has %d occupied", u, g.cur)
 		}
 	}
-	return UnitStat{}, false
+	for u, g := range o.queued {
+		if g.cur != 0 {
+			t.Errorf("after the run: %s still has %d queued", u, g.cur)
+		}
+	}
 }
 
 // sprintf is a tiny alias so tests can build expected event strings inline.
@@ -371,7 +507,7 @@ func queueOccupancy(c Conveyor, u Unit) int {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.queued[u.unit().index].val
+	return r.queued[u.unit().index]
 }
 
 // branchScope reports a branch's own scope id. Branch is an interface, so this reaches through to the implementation — which

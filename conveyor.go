@@ -125,16 +125,12 @@ type Conveyor interface {
 	// MoveTo runs in it, one item at a time, and the next item is created only when it is free. It has no MoveTo
 	// and its limit is always 1.
 	//
-	// Use it to match the stage in Stats, or call Retain / RetainFor to keep its slot after the item moves on: the
+	// Use it to match the stage in Observer events, or call Retain / RetainFor to keep its slot after the item moves on: the
 	// next item is not created until the hold is released or that work returns.
 	StartingStage() RetainableStage
 
-	// Stats returns a snapshot of the active run's state and resets the gauge windows. Safe to call at any time,
-	// from any goroutine; outside a run it reports the zero Stats.
-	Stats() Stats
-
 	// DebugUnitOccupants reports, for every unit, exactly which items occupy its body and its waiting room right
-	// now. It exists for debugging and visualization; use Stats for production observability.
+	// now. It exists for debugging and visualization; use an Observer for production observability.
 	//
 	// Safe to call at any time, from any goroutine; outside a run it reports nil.
 	DebugUnitOccupants() []UnitOccupants
@@ -164,8 +160,8 @@ type conveyor struct {
 	isRunning bool
 	finalized bool // set once ranks are assigned (finalize); the topology is frozen thereafter
 
-	// currentRun points at the active run for the duration of a Run call (nil otherwise). It backs Stats and
-	// lets a unit reach the live run (e.g. to wake waiters after a SetLimit). It is an atomic pointer so
+	// currentRun points at the active run for the duration of a Run call (nil otherwise). It backs
+	// DebugUnitOccupants and lets a unit reach the live run (e.g. to wake waiters after a SetLimit). It is an atomic pointer so
 	// concurrent readers never see a torn value.
 	currentRun atomic.Pointer[run]
 
@@ -174,6 +170,9 @@ type conveyor struct {
 	// unlimited, the default. Atomic because SetItemLimit may change it from any goroutine while a run is
 	// active; every read otherwise happens under run.mu (see run.hasItemsRoom).
 	itemLimit atomic.Int64
+
+	// obs is the merged hooks of every WithObserver option, nil if there is none. Immutable after New.
+	obs *observers
 
 	// assignHook, when set by an in-package test before Run, observes every hand-out of a branch slot (see
 	// run.grabNext). Nil in production; read without a lock, so it must be set before Run and never changed during
@@ -185,7 +184,7 @@ type conveyor struct {
 	watchHook func(delta int)
 }
 
-// Option configures a Conveyor at creation. See New, WithDrainTimeout and WithDrainContext.
+// Option configures a Conveyor at creation. See New, WithDrainTimeout, WithDrainContext and WithObserver.
 type Option func(c *conveyor)
 
 // DrainContextFunc produces the context that bounds the drain of a shutdown. cause is the first item error,
@@ -253,14 +252,14 @@ func (c *conveyor) SetItemLimit(n int) Conveyor {
 	if r := c.currentRun.Load(); r != nil {
 		r.mu.Lock()
 		r.cond.Broadcast() // wake the standby worker so a raise is picked up at once
-		r.mu.Unlock()
+		r.unlock()
 	}
 	return c
 }
 
 func (c *conveyor) ItemLimit() int { return int(c.itemLimit.Load()) }
 
-// startOwner names the implicit start stage in Stats and error messages.
+// startOwner names the implicit start stage in Observer events and error messages.
 type startOwner struct{}
 
 func (startOwner) String() string { return "start" }
@@ -281,7 +280,7 @@ func (c *conveyor) Defer(ctx context.Context, fn func(err error)) {
 	c.validateItemConveyor(it)
 	r := it.run
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	for it.parentGroup != nil {
 		it = it.parentGroup.it
 	}
@@ -295,7 +294,7 @@ func (c *conveyor) Defer(ctx context.Context, fn func(err error)) {
 func (c *conveyor) StartingStage() RetainableStage { return startHandle{c.units[0]} }
 
 // startHandle is the public handle of the implicit start stage. It is a value, so handles of one conveyor compare
-// equal (Stats matching).
+// equal (to match the Unit of an Observer event).
 type startHandle struct{ u *unit }
 
 func (h startHandle) String() string { return h.u.String() }

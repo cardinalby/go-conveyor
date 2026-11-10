@@ -477,7 +477,7 @@ return uploaded.Wait(ctx)
 - Functions run in reverse order of registration, like Go's `defer`.
 - Don't use nodes in it. The item's context is canceled by then: use `context.WithoutCancel(ctx)` for calls.
 - It may be registered from a task or a lane child, with their `ctx`. It still runs when the whole item completes.
-- The item counts in `SetItemLimit` and `Stats().InFlight` until the function returns, and `Run` waits for it. Keep
+- The item counts in `SetItemLimit` and the Observer's `InFlight` until the function returns, and `Run` waits for it. Keep
   it short.
 
 ---

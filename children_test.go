@@ -399,16 +399,15 @@ func TestChildInheritsItemNumber(t *testing.T) {
 	}
 }
 
-// TestInFlightCountsItemsNotChildren: Stats.InFlight stays bounded by the conveyor's own nodes however many
+// TestInFlightCountsItemsNotChildren: the Observer's InFlight stays bounded by the conveyor's own nodes however many
 // children a lane runs.
 func TestInFlightCountsItemsNotChildren(t *testing.T) {
-	c := New()
+	c, rec := newObserved()
 	fo := c.AddFanOut(WithName("fo")) // limit 1
 	lane := fo.AddLane(WithName("lane"))
 	mid := lane.AddStage(WithName("mid")).SetLimit(4)
 	commit := c.AddStage(WithName("commit"))
 
-	var maxInFlight atomic.Int64
 	runNOK(t, c, 6, func(ctx context.Context, no int64) error {
 		err := fo.MoveTo(ctx)
 		if err == nil {
@@ -419,19 +418,12 @@ func TestInFlightCountsItemsNotChildren(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		s := c.Stats()
-		for {
-			m := maxInFlight.Load()
-			if int64(s.InFlight.Max) <= m || maxInFlight.CompareAndSwap(m, int64(s.InFlight.Max)) {
-				break
-			}
-		}
 		return commit.MoveTo(ctx)
 	})
 
 	// start(1) + fan-out(1) + commit(1) = 3 items of the conveyor itself; children must not inflate this.
-	if got := maxInFlight.Load(); got > 3 {
-		t.Fatalf("InFlight reached %d, want <= 3 (children must not be counted)", got)
+	if got := rec.flight().peak; got < 1 || got > 3 {
+		t.Fatalf("in flight reached %d, want 1..3 (children must not be counted)", got)
 	}
 }
 

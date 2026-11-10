@@ -185,7 +185,7 @@ func TestStageSkippedEntirely(t *testing.T) {
 // rather than counting in user code — by the time the processor could decrement a counter, MoveTo has already
 // released the slot and the next item may legitimately hold it.
 func TestStartStageGatesCreation(t *testing.T) {
-	c := New()
+	c, rec := newObserved()
 	write := c.AddStage(WithName("write"))
 
 	var startPeak, startLimit atomic.Int64
@@ -194,10 +194,8 @@ func TestStartStageGatesCreation(t *testing.T) {
 			return err
 		}
 		if no == 15 {
-			// One read at the end: the window covers the whole run.
-			s := c.Stats()
-			startPeak.Store(int64(s.Units[0].Occupied.Max))
-			startLimit.Store(int64(s.Units[0].Limit))
+			startPeak.Store(int64(rec.occ(c.StartingStage()).peak)) // the peak covers the whole run
+			startLimit.Store(c.StartingStage().unit().limit.Load())
 		}
 		return nil
 	})

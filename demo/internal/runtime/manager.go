@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	conveyor "github.com/cardinalby/go-conveyor"
 	"github.com/cardinalby/go-conveyor/demo/internal/topology"
@@ -90,6 +91,9 @@ type Manager struct {
 	stopping    bool // true once CancelCtx or Stop has been called for the active run
 	forced      bool // true once Stop has been called for the active run
 	runErr      error
+	// liveWorkers is the conveyor's worker goroutines for root items: the sum of the Observer's WorkersEvent deltas.
+	// It is back at 0 when a run returns, so one counter serves every run.
+	liveWorkers atomic.Int64
 }
 
 func New() *Manager { return &Manager{} }
@@ -109,9 +113,14 @@ func (m *Manager) Run(spec topology.Spec) error {
 	// exactly as before, unbounded, until Stop cancels it — immediately if the run isn't shutting down yet, or as
 	// an escalation if CancelCtx already started a graceful one.
 	forceCtx, forceCancel := context.WithCancel(context.Background())
-	built, err := topology.Build(spec, conveyor.WithDrainContext(func(error) (context.Context, context.CancelFunc) {
-		return forceCtx, nil // Manager owns forceCancel directly; nothing for the conveyor to release itself
-	}))
+	built, err := topology.Build(spec,
+		conveyor.WithDrainContext(func(error) (context.Context, context.CancelFunc) {
+			return forceCtx, nil // Manager owns forceCancel directly; nothing for the conveyor to release itself
+		}),
+		conveyor.WithObserver(conveyor.Observer{
+			WorkersChanged: func(e conveyor.WorkersEvent) { m.liveWorkers.Add(int64(e.Delta)) },
+		}),
+	)
 	if err != nil {
 		forceCancel()
 		return err
@@ -191,14 +200,12 @@ func (m *Manager) Stop() {
 // occupants once nothing is running). Safe to call at any time, from any goroutine.
 //
 // WorkerCount is the conveyor's own worker goroutines, not runtime.NumGoroutine() (which would also count the WASM
-// runtime's own bookkeeping goroutines and anything else sharing the process): Stats().LiveWorkers is the pool that
-// runs root items, and every unit outside the root scope — a branch's own entrance, and every node inside a lane's
-// interior, at any depth (see topology.Built.Depth) — has its Occupied count summed in on top, since a lane child's
-// branchWorker goroutine runs the child's *entire* journey inline and so is invisible to LiveWorkers (a pool's work
-// never travels either, so its Occupied is exactly its running branchWorker goroutines the same way). The two sums
-// together account for every goroutine currently doing conveyor work. This is the single consumer of Stats — see
-// its own docs on why that matters — so its Min/Max gauge windows are safe to leave unread here in favor of Last,
-// the live count the UI wants.
+// runtime's own bookkeeping goroutines and anything else sharing the process): the Observer's WorkersEvent counts the
+// pool that runs root items (see liveWorkers), and every unit outside the root scope — a branch's own entrance, and
+// every node inside a lane's interior, at any depth (see topology.Built.Depth) — has its occupants' weight summed in
+// on top, since a lane child's branchWorker goroutine runs the child's *entire* journey inline and so is invisible to
+// the worker count (a pool's work never travels either, so its occupancy is exactly its running branchWorker
+// goroutines the same way). The two sums together account for every goroutine currently doing conveyor work.
 func (m *Manager) State() State {
 	m.mu.Lock()
 	built, delays, taskCounts, entries, blocked, lanePaths, retains := m.built, m.delays, m.taskCounts, m.entries, m.blocked, m.lanePaths, m.retains
@@ -217,17 +224,15 @@ func (m *Manager) State() State {
 		idByUnit[h] = id
 	}
 
-	stats := built.Conveyor.Stats()
-	s.WorkerCount = stats.LiveWorkers.Last
-	for _, u := range stats.Units {
-		if built.Depth[idByUnit[u.Unit]] > 0 {
-			s.WorkerCount += u.Occupied.Last
-		}
-	}
-
+	s.WorkerCount = int(m.liveWorkers.Load())
 	occByUnit := make(map[conveyor.Unit]conveyor.UnitOccupants)
 	for _, o := range built.Conveyor.DebugUnitOccupants() {
 		occByUnit[o.Unit] = o
+		if built.Depth[idByUnit[o.Unit]] > 0 {
+			for _, occ := range o.InBody {
+				s.WorkerCount += occ.Weight
+			}
+		}
 	}
 
 	s.Nodes = make([]NodeState, 0, len(built.Handles))

@@ -219,9 +219,6 @@ func TestDoorFailedLeaveBeforeTheWaitingRoom(t *testing.T) {
 		if occ := occupancyOf(c, fo); occ != 1 {
 			t.Errorf("fan-out occupancy = %d after the failed leave, want 1 (the item is still inside)", occ)
 		}
-		if st, ok := unitStatByName(c.Stats(), "fo"); !ok || st.Occupied.Last != 1 {
-			t.Errorf("fo Occupied.Last = %d after the failed leave, want 1", st.Occupied.Last)
-		}
 		assertClosedBodyRefusesEverything(t, ctx, fo, pool)
 		close(releaseFirst)
 		if err := s.MoveTo(ctx); err != nil {
@@ -238,7 +235,7 @@ func TestDoorFailedLeaveBeforeTheWaitingRoom(t *testing.T) {
 // the fan-out slot — and a call context canceled there leaves it standing there with a closed body. The retried MoveTo
 // resumes waiting from that spot and never counts the item in the waiting room twice.
 func TestDoorFailedLeaveAfterTheWaitingRoom(t *testing.T) {
-	c := New()
+	c, rec := newObserved()
 	fo := c.AddFanOut(WithName("fo")).SetLimit(2)
 	pool := fo.AddPool(WithName("pool"))
 	s := c.AddStage(WithName("s")).SetQueueSize(2)
@@ -289,8 +286,8 @@ func TestDoorFailedLeaveAfterTheWaitingRoom(t *testing.T) {
 		if q := queueOccupancy(c, s); q != 0 {
 			t.Errorf("s waiting room holds %d after the item entered, want 0", q)
 		}
-		if st, ok := unitStatByName(c.Stats(), "s"); !ok || st.Queued.Max != 1 {
-			t.Errorf("s Queued.Max = %d over the run, want 1: a retried leave must not count the item twice", st.Queued.Max)
+		if peak := rec.queue(s).peak; peak != 1 {
+			t.Errorf("s queue peak = %d over the run, want 1: a retried leave must not count the item twice", peak)
 		}
 		return nil
 	})

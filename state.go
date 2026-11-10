@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // This file holds the lock-protected state machine that backs a run: creating items, the admission gate
@@ -41,6 +42,10 @@ type taskCollection struct {
 	// workCtx is the context handed to this collection's work on a pool: the scheduling item's context, marked as
 	// non-movable. Built once and shared by every piece of work here, so pool work costs no allocation per task.
 	workCtx context.Context
+
+	// queuedSince is when the collection was queued on its branch (a run.obsNow reading): the start of the Waited of
+	// its tasks (see OccupiedEvent).
+	queuedSince time.Duration
 }
 
 // nonMovableCtx returns (and caches) the context for pool work, which cannot travel. Caller holds run.mu.
@@ -77,6 +82,8 @@ type grabbed struct {
 	// weight is what the work took of the branch's limit; runWork gives the same amount back (pool work only — a
 	// child's weight is released with the child).
 	weight int
+	// since is when pool work took its weight (see run.addOccupied): the start of its Held.
+	since time.Duration
 }
 
 // scopeList is the in-flight list of one scope, ordered by creation. It gives an O(1) ordering gate (each item
@@ -91,12 +98,15 @@ func (c *conveyor) newRun() *run {
 	c.finalize()
 	n := len(c.units)
 	r := &run{
-		conveyor:   c,
-		occupancy:  make([]windowedInt, n),
-		queued:     make([]windowedInt, n),
-		taskQueues: make([][]*taskCollection, n),
-		scopes:     make([]scopeList, c.nextScope+1),
-		shutdownCh: make(chan struct{}),
+		conveyor:    c,
+		obs:         c.obs,
+		occupancy:   make([]int, n),
+		queued:      make([]int, n),
+		taskQueues:  make([][]*taskCollection, n),
+		scopes:      make([]scopeList, c.nextScope+1),
+		shutdownCh:  make(chan struct{}),
+		deliveredCh: make(chan struct{}, 1),
+		obsBase:     time.Now(),
 	}
 	r.cond = sync.NewCond(&r.mu)
 	return r
@@ -112,8 +122,8 @@ func (r *run) newRootItem() *item {
 	itemCtx, cancel := context.WithCancelCause(r.itemsCtx)
 	it.ctx = withItem(itemCtx, it)
 	it.cancel = cancel
-	r.inFlight.add(1)                          // InFlight counts the conveyor's own items, not the children of lane work
-	r.occupy(it, r.conveyor.units[0], true, 1) // the start stage: rank 0 of the root scope
+	r.addInFlight(it, 1, nil)                          // the conveyor's own items only, not the children of lane work
+	r.occupy(it, r.conveyor.units[0], true, 1, noWait) // the start stage: rank 0 of the root scope
 	return it
 }
 
@@ -126,7 +136,7 @@ func (r *run) newChildItem(col *taskCollection, w int) *item {
 	it.parentGroup = col.group
 	it.lane = l
 	it.ctx = withItem(col.group.ctx, it)
-	r.occupy(it, l.start, true, w) // the lane's start gate: rank 0 of the lane's scope
+	r.occupy(it, l.start, true, w, col.queuedSince) // the lane's start gate: rank 0 of the lane's scope
 	return it
 }
 
@@ -144,6 +154,9 @@ func (r *run) newItem(no int64, scope int) *item {
 		entered:  make([]bool, n),
 		body:     make([]bodyState, n),
 		queuedAt: -1,
+	}
+	if r.obs != nil && len(r.obs.released) > 0 {
+		it.since = make([]time.Duration, n)
 	}
 	list := &r.scopes[scope]
 	it.prev = list.tail
@@ -179,7 +192,7 @@ func (r *run) canEnter(it *item, u *unit, w int) bool {
 // It is the single point where occupancy is compared against a limit, so a live SetLimit is observed uniformly by
 // every admission path (canEnter, pump, the lane worker's pull-next). Caller holds mu.
 func (r *run) unitHasRoom(j, w int) bool {
-	occ := r.occupancy[j].val
+	occ := r.occupancy[j]
 	// limit-occ, not occ+w: occ >= 0 and limit >= 1, so the difference cannot overflow where a sum could.
 	return occ == 0 || w <= int(r.conveyor.units[j].limit.Load())-occ
 }
@@ -189,7 +202,7 @@ func (r *run) unitHasRoom(j, w int) bool {
 // stage's own admission, so a live SetItemLimit is observed the same way a live SetLimit is. Caller holds mu.
 func (r *run) hasItemsRoom() bool {
 	limit := r.conveyor.itemLimit.Load()
-	return limit <= 0 || int64(r.inFlight.val) < limit
+	return limit <= 0 || int64(r.inFlight) < limit
 }
 
 // canEnterQueue reports whether it may step into the waiting room in front of unit u right now: room there, and
@@ -197,7 +210,7 @@ func (r *run) hasItemsRoom() bool {
 // the node itself is canEnter; the two differ only in which counter and which rank they read, which is what keeps
 // a queued item from letting a follower past it. Caller holds mu.
 func (r *run) canEnterQueue(it *item, u *unit) bool {
-	if r.queued[u.index].val >= int(u.queueSize.Load()) {
+	if r.queued[u.index] >= int(u.queueSize.Load()) {
 		return false
 	}
 	if it.prev != nil && it.prev.maxRank < u.queueRank() {
@@ -252,6 +265,7 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 	if err := r.joinPending(ctx, it); err != nil {
 		return err
 	}
+	waitFrom := r.obsNow()
 	if it.queuedAt != target.index {
 		for {
 			if err := r.waitUntil(ctx, it, func() bool {
@@ -260,7 +274,7 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 				return err
 			}
 			if r.canEnter(it, target, w) {
-				r.takeUnit(it, target, publish, w)
+				r.takeUnit(it, target, publish, w, waitFrom)
 				return nil
 			}
 			if r.canEnterQueue(it, target) {
@@ -277,7 +291,7 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 	if err := r.waitUntil(ctx, it, func() bool { return r.canEnter(it, target, w) }); err != nil {
 		return err
 	}
-	r.takeUnit(it, target, publish, w)
+	r.takeUnit(it, target, publish, w, waitFrom)
 	return nil
 }
 
@@ -289,7 +303,7 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 func (r *run) takeQueue(it *item, u *unit) {
 	// An item waits in one place at a time: a slot left in front of an earlier node by a failed move is given back.
 	r.leaveQueue(it, it.queuedAt)
-	r.queued[u.index].add(1)
+	r.addQueued(u.index, 1)
 	it.queuedAt = u.index
 	if q := u.queueRank(); q > it.reachedRank {
 		it.reachedRank = q
@@ -307,7 +321,7 @@ func (r *run) leaveQueue(it *item, j int) {
 	if j < 0 || it.queuedAt != j {
 		return
 	}
-	r.queued[j].add(-1)
+	r.addQueued(j, -1)
 	it.queuedAt = -1
 }
 
@@ -345,7 +359,7 @@ func (r *run) tryEnterUnit(it *item, target *unit, publish bool, w int) (bool, e
 			return false, err
 		}
 	}
-	r.takeUnit(it, target, publish, w)
+	r.takeUnit(it, target, publish, w, noWait)
 	return true, nil
 }
 
@@ -392,9 +406,10 @@ func (r *run) closeBody(it *item, w *taskGroup) error {
 
 // takeUnit is the mutation half of a move: occupy u with weight w, release everything the item held behind it, wake
 // the waiters that may now proceed. Every entry path funnels through it once admissibility has been established (by
-// waiting, in enterUnit, or by a single check in tryEnterUnit). Caller holds mu.
-func (r *run) takeUnit(it *item, u *unit, publish bool, w int) {
-	r.occupy(it, u, publish, w)
+// waiting, in enterUnit, or by a single check in tryEnterUnit). waitFrom is when the item began to wait for u (see
+// run.addOccupied). Caller holds mu.
+func (r *run) takeUnit(it *item, u *unit, publish bool, w int, waitFrom time.Duration) {
+	r.occupy(it, u, publish, w, waitFrom)
 	if u.holdsUpstream() {
 		// The release admission would do is deferred: the token stays with the item until its initial batch has made
 		// progress (see upstreamHold). Everything else the item may still hold behind it is released as usual.
@@ -407,8 +422,11 @@ func (r *run) takeUnit(it *item, u *unit, publish bool, w int) {
 // occupy takes w slots of unit u for it — the real weight, never clamped to the limit, so a later SetLimit raise
 // cannot overbook the unit — records that u has been entered, and raises the item's high-water rank: to u's rank if
 // publish, else to the waiting room's (see enterUnit). Caller holds mu.
-func (r *run) occupy(it *item, u *unit, publish bool, w int) {
-	r.addOcc(u.index, w)
+func (r *run) occupy(it *item, u *unit, publish bool, w int, waitFrom time.Duration) {
+	since := r.addOccupied(u.index, w, waitFrom)
+	if it.since != nil {
+		it.since[u.index] = since
+	}
 	it.occupied[u.index] += w
 	it.entered[u.index] = true
 	if u.rank > it.reachedRank {
@@ -423,19 +441,16 @@ func (r *run) occupy(it *item, u *unit, publish bool, w int) {
 	}
 }
 
-// addOcc changes unit j's occupancy by delta, maintaining its per-read window (see windowedInt). All occupancy
-// mutations funnel through here so the window is always accurate.
-func (r *run) addOcc(j, delta int) { r.occupancy[j].add(delta) }
-
 // occupySlot / releaseSlot take/return w slots of unit j for it without touching rank or entered — used for pool
-// slots held on behalf of a running task (caller holds mu).
-func (r *run) occupySlot(it *item, j, w int) {
-	r.addOcc(j, w)
+// slots held on behalf of a running task (caller holds mu). occupySlot returns the since that releaseSlot wants (see
+// run.addOccupied).
+func (r *run) occupySlot(it *item, j, w int, waitFrom time.Duration) time.Duration {
 	it.occupied[j] += w
+	return r.addOccupied(j, w, waitFrom)
 }
 
-func (r *run) releaseSlot(it *item, j, w int) {
-	r.addOcc(j, -w)
+func (r *run) releaseSlot(it *item, j, w int, since time.Duration) {
+	r.addReleased(j, w, since)
 	it.occupied[j] -= w
 }
 
@@ -596,7 +611,7 @@ func (r *run) dischargeHold(it *item, h *upstreamHold) {
 		return // finishItem has swept everything already
 	}
 	if h.queued {
-		r.queued[h.queuedUnit].add(-1)
+		r.addQueued(h.queuedUnit, -1)
 	}
 	r.releaseBelow(it, it.reachedRank)
 }
@@ -642,7 +657,11 @@ func (r *run) freeUnit(it *item, u *unit) bool {
 	if n == 0 {
 		return false
 	}
-	r.addOcc(u.index, -n)
+	var since time.Duration
+	if it.since != nil {
+		since = it.since[u.index]
+	}
+	r.addReleased(u.index, n, since)
 	it.occupied[u.index] = 0
 	if u.kind == kindStart && u.branchSeries != nil {
 		r.pump(u.index)
@@ -664,7 +683,7 @@ func (r *run) finishItem(it *item) {
 	for _, h := range it.holds { // held units are swept below; held queued tokens are given back here
 		h.done = true
 		if h.queued {
-			r.queued[h.queuedUnit].add(-1)
+			r.addQueued(h.queuedUnit, -1)
 		}
 	}
 	it.holds = nil
@@ -705,7 +724,7 @@ func (r *run) unlink(it *item) {
 // may displace the head; pulls simply continue from the new head.
 //
 // It also counts the collection in run.queued, the same counter a stage's waiting room uses — a branch's queue is its
-// waiting room, and this is what Stats reports as the branch's backlog (see UnitStat.Queued). Nothing else is shared:
+// waiting room, and this is what an Observer sees as the branch's backlog (see QueueEvent). Nothing else is shared:
 // the admission side (canEnterQueue / takeQueue / item.queuedAt) is never reached for a branch's start gate, because
 // work is born there rather than moving to it, so the counter is the branch's alone.
 func (r *run) insertCollection(branchIdx int, col *taskCollection) {
@@ -718,7 +737,8 @@ func (r *run) insertCollection(branchIdx int, col *taskCollection) {
 	copy(q[i+1:], q[i:])
 	q[i] = col
 	r.taskQueues[branchIdx] = q
-	r.queued[branchIdx].add(1)
+	col.queuedSince = r.obsNow()
+	r.addQueued(branchIdx, 1)
 	col.group.addSource()
 }
 
@@ -741,7 +761,7 @@ func (r *run) dequeue(branchIdx int, col *taskCollection) {
 		q[len(q)-1] = nil
 		r.taskQueues[branchIdx] = q[:len(q)-1]
 	}
-	r.queued[branchIdx].add(-1)
+	r.addQueued(branchIdx, -1)
 	if col.hold != nil {
 		r.branchStarted(col, branchIdx, false) // an entering collection that left without a start still ends its wait
 	}
@@ -830,7 +850,7 @@ func (r *run) startWork(col *taskCollection, branchIdx int, fn TaskFunc, w int) 
 	if col.branch.isLane() {
 		g.child = r.newChildItem(col, w)
 	} else {
-		r.occupySlot(col.it, branchIdx, w)
+		g.since = r.occupySlot(col.it, branchIdx, w, col.queuedSince)
 	}
 	col.group.workStarted()
 	if col.hold != nil {
@@ -867,7 +887,7 @@ func (r *run) branchWorker(branchIdx int, g grabbed) {
 			r.pump(branchIdx)
 		}
 		r.cond.Broadcast()
-		r.mu.Unlock()
+		r.unlock()
 		if !ok {
 			return
 		}
@@ -885,15 +905,15 @@ func (r *run) runWork(branchIdx int, g grabbed) {
 	}
 	r.mu.Lock()
 	ctx := g.col.nonMovableCtx()
-	r.mu.Unlock()
+	r.unlock()
 
 	err := g.fn(ctx)
 
 	r.mu.Lock()
-	r.releaseSlot(g.col.it, branchIdx, g.weight)
+	r.releaseSlot(g.col.it, branchIdx, g.weight, g.since)
 	g.col.group.workDone(err, g.col.branch.start)
 	r.cond.Broadcast()
-	r.mu.Unlock()
+	r.unlock()
 }
 
 // releaseStageHold ends the Retain hold h of it, if it is still live, and frees the slot if the item has moved on
@@ -901,7 +921,7 @@ func (r *run) runWork(branchIdx int, g grabbed) {
 // after the item finished.
 func (r *run) releaseStageHold(it *item, h *stageHold) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.unlock()
 	i := slices.Index(it.stageHolds, h)
 	if i < 0 {
 		return // already released, or dropped when the item finished
@@ -921,7 +941,7 @@ func (r *run) runRetain(w *taskGroup, fn TaskFunc) {
 	r.mu.Lock()
 	w.workDone(err, w.retainUnit)
 	r.cond.Broadcast()
-	r.mu.Unlock()
+	r.unlock()
 }
 
 // setLimit publishes a unit's new capacity and, if a run is active, wakes it so waiting items re-check admission
@@ -955,7 +975,7 @@ func (u *unit) storeDial(dial *atomic.Int64, v int64, then func(r *run)) {
 			then(r)
 		}
 		r.cond.Broadcast()
-		r.mu.Unlock()
+		r.unlock()
 	}
 	r := u.conveyor.currentRun.Load()
 	if r == nil {
@@ -967,7 +987,7 @@ func (u *unit) storeDial(dial *atomic.Int64, v int64, then func(r *run)) {
 			then(r)
 		}
 		r.cond.Broadcast()
-		r.mu.Unlock()
+		r.unlock()
 	}
 	if r2 := u.conveyor.currentRun.Load(); r2 != nil && r2 != r {
 		wake(r2)
@@ -1022,7 +1042,7 @@ func (r *run) waitUntil(ctx context.Context, it *item, admissible func() bool) e
 	wake := func() {
 		r.mu.Lock()
 		r.cond.Broadcast()
-		r.mu.Unlock()
+		r.unlock()
 	}
 	stop := context.AfterFunc(ctx, wake)
 	defer stop()
@@ -1033,7 +1053,7 @@ func (r *run) waitUntil(ctx context.Context, it *item, admissible func() bool) e
 	r.parked++
 	defer func() { r.parked-- }()
 	for {
-		r.cond.Wait()
+		r.wait()
 		if err := it.cancelCause(ctx); err != nil {
 			r.dropDormantIfCanceled(it)
 			return err

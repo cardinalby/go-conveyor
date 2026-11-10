@@ -892,8 +892,8 @@ func TestBackpressure_StartStageTokenThrottlesItemCreation(t *testing.T) {
 				if got := inBodyOf(c, start); !slices.Equal(got, []int64{2}) {
 					t.Errorf("start = %v while item 2 holds it, want [2]", got)
 				}
-				if s := c.Stats(); s.InFlight.Last != 2 {
-					t.Errorf("InFlight = %d while the start slot is held, want 2 (no item 3 yet)", s.InFlight.Last)
+				if n := inFlightOf(c); n != 2 {
+					t.Errorf("in flight = %d while the start slot is held, want 2 (no item 3 yet)", n)
 				}
 				close(bt.gate("1/p1"))
 				waitFor(t, "item 3 created", func() bool { return slices.Contains(inBodyOf(c, start), 3) })
@@ -973,10 +973,10 @@ func TestBackpressureStrict_CancellationDropsEnteringCollectionAndDischarges(t *
 	rn.mu.Lock()
 	defer rn.mu.Unlock()
 	for j, u := range rn.conveyor.units {
-		if occ := rn.occupancy[j].val; occ != 0 {
+		if occ := rn.occupancy[j]; occ != 0 {
 			t.Errorf("%s still holds %d after the run", u, occ)
 		}
-		if q := rn.queued[j].val; q != 0 {
+		if q := rn.queued[j]; q != 0 {
 			t.Errorf("%s still has %d queued after the run", u, q)
 		}
 	}
