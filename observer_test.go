@@ -772,8 +772,16 @@ func TestObserverPanicLosesNoEvent(t *testing.T) {
 			panic(boom)
 		}
 	}}
+	var start Unit
+	var startReleases atomic.Int64
+	countStart := Observer{Released: func(e ReleasedEvent) {
+		if e.Unit == start {
+			startReleases.Add(1)
+		}
+	}}
 	rec := &obsRec{occupied: map[Unit]*obsGauge{}, queued: map[Unit]*obsGauge{}}
-	c := New(WithObserver(panicky), WithObserver(rec.observer()))
+	c := New(WithObserver(panicky), WithObserver(rec.observer()), WithObserver(countStart))
+	start = c.StartingStage()
 	s = c.AddStage(WithName("s"))
 	next := c.AddStage(WithName("next"))
 
@@ -786,8 +794,9 @@ func TestObserverPanicLosesNoEvent(t *testing.T) {
 		}()
 		// The entry to s also released the start stage: both events are in one delivery, the release after the panic.
 		sawEntry = rec.occ(s)
-		if got := rec.occ(c.StartingStage()).cur; got != 0 {
-			t.Errorf("start stage after the item moved on: observed %d, want 0 — the event after the panic was lost", got)
+		// Counted, not read from the occupancy sum: the next item may already be in the start stage.
+		if got := startReleases.Load(); got != 1 {
+			t.Errorf("start stage releases after the item moved on: %d, want 1 — the event after the panic was lost", got)
 		}
 		return next.MoveTo(ctx)
 	})
