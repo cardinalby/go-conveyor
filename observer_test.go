@@ -427,6 +427,251 @@ func TestObserverTaskWaited(t *testing.T) {
 	}
 }
 
+// releaseLog is a test Observer that keeps the ReleasedEvents of each unit.
+type releaseLog struct {
+	mu  sync.Mutex
+	evs map[Unit][]ReleasedEvent
+}
+
+func newReleaseLog() *releaseLog { return &releaseLog{evs: map[Unit][]ReleasedEvent{}} }
+
+func (l *releaseLog) observer() Observer {
+	return Observer{Released: func(e ReleasedEvent) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.evs[e.Unit] = append(l.evs[e.Unit], e)
+	}}
+}
+
+// of returns the releases of u in delivery order.
+func (l *releaseLog) of(u Unit) []ReleasedEvent {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.evs[u])
+}
+
+// maxKept returns the longest Held - Worked of evs: the longest time a weight was kept after its item began to move
+// on.
+func maxKept(evs []ReleasedEvent) time.Duration {
+	var kept time.Duration
+	for _, e := range evs {
+		kept = max(kept, e.Held-e.Worked)
+	}
+	return kept
+}
+
+// TestObserverWorked: a stage's Worked ends when the item begins the move out of it, so the wait for room in the next
+// node is in Held only. In the node where the item ends, Worked is all of Held.
+func TestObserverWorked(t *testing.T) {
+	const hold = 30 * time.Millisecond
+	log := newReleaseLog()
+	c := New(WithObserver(log.observer()))
+	a := c.AddStage(WithName("a")).SetLimit(2)
+	b := c.AddStage(WithName("b")) // limit 1: item 2 waits in a while item 1 is in b
+
+	runNOK(t, c, 2, func(ctx context.Context, no int64) error {
+		if err := a.MoveTo(ctx); err != nil {
+			return err
+		}
+		if no == 2 {
+			time.Sleep(hold) // its own work in a
+		}
+		if err := b.MoveTo(ctx); err != nil {
+			return err
+		}
+		if no == 1 {
+			waitFor(t, "item 2 to wait at the door of b", func() bool { return parkedOf(c) == 1 })
+			time.Sleep(hold)
+		}
+		return nil
+	})
+
+	inA, inB := log.of(a), log.of(b)
+	if len(inA) != 2 || len(inB) != 2 {
+		t.Fatalf("releases: %d of a, %d of b, want 2 and 2", len(inA), len(inB))
+	}
+	second := inA[0] // item 2 holds a the longest: its own work, then the wait for b
+	if inA[1].Held > second.Held {
+		second = inA[1]
+	}
+	if second.Worked < hold {
+		t.Errorf("item 2 in a: Worked = %v, want at least %v of its own work", second.Worked, hold)
+	}
+	if kept := second.Held - second.Worked; kept < hold {
+		t.Errorf("item 2 in a: Held - Worked = %v, want at least %v of waiting for b", kept, hold)
+	}
+	for _, e := range inA {
+		if e.Err != nil {
+			t.Errorf("a, which the item moved on from: Err = %v, want nil", e.Err)
+		}
+	}
+	for _, e := range inB {
+		if e.Worked != e.Held || e.Err != nil {
+			t.Errorf("b, where the item ended: Held %v, Worked %v, Err %v; want Worked == Held, no Err",
+				e.Held, e.Worked, e.Err)
+		}
+	}
+}
+
+// TestObserverWorkedFanOut: a fan-out's Worked includes the wait for the item's tasks there, which are its work. A
+// pool task's Worked is its Held.
+func TestObserverWorkedFanOut(t *testing.T) {
+	const hold = 30 * time.Millisecond
+	log := newReleaseLog()
+	c := New(WithObserver(log.observer()))
+	fo := c.AddFanOut(WithName("fo"))
+	pool := fo.AddPool(WithName("pool"))
+	commit := c.AddStage(WithName("commit"))
+
+	err := runOnce(t, c, func(ctx context.Context) error {
+		err := fo.MoveTo(ctx)
+		if err == nil {
+			err = fo.Schedule(ctx, pool.NewTasks(1, func(context.Context, int) error {
+				time.Sleep(hold)
+				return nil
+			}))
+		}
+		if err != nil {
+			return err
+		}
+		return commit.MoveTo(ctx)
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("run failed: %v", err)
+	}
+
+	inFo, inPool := log.of(fo), log.of(pool)
+	if len(inFo) != 1 || len(inPool) != 1 {
+		t.Fatalf("releases: %d of fo, %d of pool, want 1 and 1", len(inFo), len(inPool))
+	}
+	if e := inFo[0]; e.Worked < hold {
+		t.Errorf("fo: Worked = %v, want at least %v: the item waited there for its task", e.Worked, hold)
+	}
+	if e := inPool[0]; e.Worked != e.Held || e.Held < hold {
+		t.Errorf("pool: Held %v, Worked %v, want equal and at least %v", e.Held, e.Worked, hold)
+	}
+}
+
+// TestObserverWorkedKept: a weight kept after the item moved on, by Retain or by a Balanced fan-out until the item's
+// first task starts, is in Held but not in Worked.
+func TestObserverWorkedKept(t *testing.T) {
+	const hold = 30 * time.Millisecond
+
+	t.Run("Retain", func(t *testing.T) {
+		log := newReleaseLog()
+		c := New(WithObserver(log.observer()))
+		a := c.AddStage(WithName("a"))
+		b := c.AddStage(WithName("b"))
+
+		err := runOnce(t, c, func(ctx context.Context) error {
+			if err := a.MoveTo(ctx); err != nil {
+				return err
+			}
+			release := a.Retain(ctx)
+			if err := b.MoveTo(ctx); err != nil {
+				return err
+			}
+			time.Sleep(hold)
+			release()
+			return nil
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("run failed: %v", err)
+		}
+
+		inA := log.of(a)
+		if len(inA) != 1 {
+			t.Fatalf("releases of a: %d, want 1", len(inA))
+		}
+		if e := inA[0]; e.Held-e.Worked < hold || e.Err != nil {
+			t.Errorf("a: Held %v, Worked %v, Err %v; want Held - Worked at least %v, no Err",
+				e.Held, e.Worked, e.Err, hold)
+		}
+	})
+
+	t.Run("Balanced", func(t *testing.T) {
+		log := newReleaseLog()
+		c := New(WithObserver(log.observer()))
+		fo := c.AddFanOut(WithName("fo")).SetLimit(2)
+		pool := fo.AddPool(WithName("pool")) // limit 1: item 2's task waits for item 1's
+
+		runNOK(t, c, 2, func(ctx context.Context, no int64) error {
+			if err := fo.MoveTo(ctx); err != nil {
+				return err
+			}
+			return fo.Schedule(ctx, pool.NewTasks(1, func(context.Context, int) error {
+				if no == 1 {
+					waitFor(t, "item 2 to enter fo", func() bool { return occupancyOf(c, fo) == 2 })
+					time.Sleep(hold)
+				}
+				return nil
+			}))
+		})
+
+		// Item 2 keeps the starting stage from its move to fo until its task starts, after item 1's.
+		if kept := maxKept(log.of(c.StartingStage())); kept < hold {
+			t.Errorf("start: longest Held - Worked = %v, want at least %v", kept, hold)
+		}
+	})
+}
+
+// TestObserverReleasedErr: Err is reported where the work ended. The node the item ended in gets the item's outcome,
+// a task its own error, and a node the item moved on from gets nil, also when it is released only as the item ends.
+func TestObserverReleasedErr(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		branch func(FanOut) Branch
+	}{
+		{"pool", func(fo FanOut) Branch { return fo.AddPool(WithName("br")) }},
+		{"lane", func(fo FanOut) Branch { return fo.AddLane(WithName("br")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			boom := errors.New("boom")
+			log := newReleaseLog()
+			c := New(WithObserver(log.observer()))
+			a := c.AddStage(WithName("a"))
+			fo := c.AddFanOut(WithName("fo"))
+			br := tc.branch(fo)
+			b := c.AddStage(WithName("b"))
+
+			err := runOnce(t, c, func(ctx context.Context) error {
+				if err := a.MoveTo(ctx); err != nil {
+					return err
+				}
+				_ = a.Retain(ctx) // never released: freed when the item ends
+				err := fo.MoveTo(ctx)
+				if err == nil {
+					err = fo.Schedule(ctx, br.NewTasks(1, func(context.Context, int) error { return boom }))
+				}
+				if err == nil {
+					err = b.MoveTo(ctx) // the task failed, so the item cannot leave fo
+				}
+				return err
+			})
+			if !runFailedWith(err, boom) {
+				t.Fatalf("Run = %v, want boom", err)
+			}
+
+			inA, inFo, inBr, inB := log.of(a), log.of(fo), log.of(br), log.of(b)
+			if len(inA) != 1 || len(inFo) != 1 || len(inBr) != 1 || len(inB) != 0 {
+				t.Fatalf("releases: %d of a, %d of fo, %d of %s, %d of b; want 1, 1, 1, 0",
+					len(inA), len(inFo), len(inBr), tc.name, len(inB))
+			}
+			if e := inA[0]; e.Err != nil {
+				t.Errorf("a, which the item moved on from: Err = %v, want nil", e.Err)
+			}
+			if e := inFo[0]; !errors.Is(e.Err, boom) || e.Worked != e.Held {
+				t.Errorf("fo, where the item ended: Held %v, Worked %v, Err %v; want Worked == Held, Err boom",
+					e.Held, e.Worked, e.Err)
+			}
+			if e := inBr[0]; !errors.Is(e.Err, boom) || e.Worked != e.Held {
+				t.Errorf("%s: Held %v, Worked %v, Err %v; want Worked == Held, Err boom",
+					tc.name, e.Held, e.Worked, e.Err)
+			}
+		})
+	}
+}
+
 // TestObserverItemDoneReportsOutcome: ItemDone carries the item's outcome: nil, its own error, or the ShutdownError
 // of an item the conveyor aborted.
 func TestObserverItemDoneReportsOutcome(t *testing.T) {
@@ -1000,7 +1245,7 @@ func TestNoObserverRecordsNothing(t *testing.T) {
 			bad.Store("an event buffer was taken")
 		case r.obsNow() != 0:
 			bad.Store("the clock was read")
-		case it.since != nil || it.startedAt != 0:
+		case it.times != nil || it.startedAt != 0:
 			bad.Store("the item has timestamps")
 		}
 		return nil

@@ -383,7 +383,8 @@ func (g *obsGauge) add(delta, level int) {
 	g.peak = max(g.peak, level)
 }
 
-// obsRec is a test Observer that keeps an obsGauge per counter and counts the events.
+// obsRec is a test Observer that keeps an obsGauge per counter, counts the events and notes ReleasedEvents with
+// impossible durations.
 type obsRec struct {
 	mu       sync.Mutex
 	inFlight obsGauge
@@ -391,6 +392,7 @@ type obsRec struct {
 	occupied map[Unit]*obsGauge
 	queued   map[Unit]*obsGauge
 	events   int
+	badSpans []string
 }
 
 // newObserved is New with an obsRec attached.
@@ -423,7 +425,13 @@ func (o *obsRec) observer() Observer {
 			locked(func() { unitGauge(o.occupied, e.Unit).add(e.Weight, e.Occupied) })
 		},
 		Released: func(e ReleasedEvent) {
-			locked(func() { unitGauge(o.occupied, e.Unit).add(-e.Weight, e.Occupied) })
+			locked(func() {
+				unitGauge(o.occupied, e.Unit).add(-e.Weight, e.Occupied)
+				// An error is reported only where the item did not move on, and there Worked is all of Held.
+				if e.Worked < 0 || e.Worked > e.Held || (e.Err != nil && e.Worked != e.Held) {
+					o.badSpans = append(o.badSpans, sprintf("%s: Held %v, Worked %v, Err %v", e.Unit, e.Held, e.Worked, e.Err))
+				}
+			})
 		},
 		WorkersChanged: func(e WorkersEvent) { locked(func() { o.workers.add(e.Delta, e.Live) }) },
 	}
@@ -472,7 +480,8 @@ func (o *obsRec) occupiedUnits() []string {
 	return names
 }
 
-// assertBalanced checks what Run promises an Observer once it has returned: events came, and every sum is back at 0.
+// assertBalanced checks what Run promises an Observer once it has returned: events came, every sum is back at 0, and
+// every release had possible durations.
 func (o *obsRec) assertBalanced(t *testing.T) {
 	t.Helper()
 	o.mu.Lock()
@@ -492,6 +501,9 @@ func (o *obsRec) assertBalanced(t *testing.T) {
 		if g.cur != 0 {
 			t.Errorf("after the run: %s still has %d queued", u, g.cur)
 		}
+	}
+	for _, s := range o.badSpans {
+		t.Errorf("released with wrong durations: %s", s)
 	}
 }
 

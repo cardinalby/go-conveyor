@@ -87,6 +87,17 @@ type ReleasedEvent struct {
 	Weight   int           // the weight given back
 	Occupied int           // the node's weight in use right after the event
 	Held     time.Duration // how long this weight was held
+	// Worked is the part of Held until the item began the move that took it out of the node: the call to MoveTo or
+	// TryMoveTo that succeeded. Out of a fan-out, MoveTo first waits for the item's work there; that wait is Worked
+	// too. The rest of Held is the time the weight was kept after that: the item waited for room in the next node, a
+	// Balanced or Strict fan-out held it, or Retain, RetainFor or FanOut.Retain kept it (work they run after the item
+	// moved on is not in Worked). Worked equals Held if the item did not move on: in the node it ended in, and for a
+	// pool task. The wait of a failed MoveTo counts as Worked.
+	Worked time.Duration
+	// Err is the outcome of the work that ended in this node: in the node the item ended in, the item's outcome (as in
+	// ItemDoneEvent; for lane work, the task's outcome); for a pool task, the error it returned. nil for a node the
+	// item moved on from. An item that ends while it waits in a waiting room ends in no node.
+	Err error
 }
 
 // WorkersEvent reports a change of the number of worker goroutines that run the conveyor's own items. Lane children
@@ -169,7 +180,8 @@ type obsEvent struct {
 	delta int           // the weight taken or given back, or the worker delta
 	level int           // the counter right after the change
 	dur   time.Duration // Waited, Held or Duration
-	err   error         // the item's outcome (obsItemDone)
+	work  time.Duration // Worked (obsReleased)
+	err   error         // the outcome (obsItemDone, obsReleased)
 }
 
 // eventBuf holds the events of one lock hold. Buffers are pooled, so recording an event costs no allocation.
@@ -318,7 +330,9 @@ func (o *observers) deliver(evs []obsEvent, pos *obsPos) {
 				o.occupied[pos.hook](pub)
 			}
 		case obsReleased:
-			pub := ReleasedEvent{Unit: e.unit.handle(), Weight: e.delta, Occupied: e.level, Held: e.dur}
+			pub := ReleasedEvent{
+				Unit: e.unit.handle(), Weight: e.delta, Occupied: e.level, Held: e.dur, Worked: e.work, Err: e.err,
+			}
 			for ; pos.hook < len(o.released); pos.hook++ {
 				o.released[pos.hook](pub)
 			}
@@ -336,6 +350,15 @@ func (o *observers) deliver(evs []obsEvent, pos *obsPos) {
 
 // noWait is the waitFrom of an entry that did not wait (see run.occupy).
 const noWait time.Duration = -1
+
+// notLeft is the left of a unitTimes whose item has not moved on from the unit.
+const notLeft time.Duration = -1
+
+// unitTimes is when an item took its weight in a unit (an addOccupied reading) and when it began the move that took
+// it out of the unit, or notLeft.
+type unitTimes struct {
+	since, left time.Duration
+}
 
 // addQueued changes what waits in front of unit j by delta (+1 or -1). All changes of run.queued funnel through here.
 func (r *run) addQueued(j, delta int) {
@@ -370,12 +393,19 @@ func (r *run) addOccupied(j, w int, waitFrom time.Duration) time.Duration {
 	return now
 }
 
-// addReleased gives weight w of unit j back. since is what addOccupied returned for that weight.
-func (r *run) addReleased(j, w int, since time.Duration) {
+// addReleased gives weight w of unit j back. t.since is what addOccupied returned for that weight; err is the outcome
+// of what ended there, nil if the item moved on (t.left is set).
+func (r *run) addReleased(j, w int, t unitTimes, err error) {
 	r.occupancy[j] -= w
 	if o := r.obs; o != nil && len(o.released) > 0 {
+		held := r.obsNow() - t.since
+		worked := held
+		if t.left != notLeft {
+			worked, err = t.left-t.since, nil
+		}
 		r.record(obsEvent{
-			kind: obsReleased, unit: r.conveyor.units[j], delta: w, level: r.occupancy[j], dur: r.obsNow() - since,
+			kind: obsReleased, unit: r.conveyor.units[j], delta: w, level: r.occupancy[j], dur: held, work: worked,
+			err: err,
 		})
 	}
 }

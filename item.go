@@ -47,9 +47,9 @@ type item struct {
 	// node stays "entered once ever" even after the item leaves it. Waiting in front of a node does not count as
 	// entering it (see run.takeQueue).
 	entered []bool
-	// since[k] is when this item took its weight in unit k (see run.addOccupied): the start of the Held of its
-	// ReleasedEvent. nil unless an Observer wants that event.
-	since []time.Duration
+	// times[k] is when this item took its weight in unit k and when it began to move on from it: the Held and Worked
+	// of its ReleasedEvent. nil unless an Observer wants that event.
+	times []unitTimes
 	// startedAt is when a root item was created, for ItemDoneEvent.Duration.
 	startedAt time.Duration
 	// body[k] is this item's body state at fan-out k (by unit index): where the item stands with the work it may add

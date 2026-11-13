@@ -395,7 +395,7 @@ func (r *run) completeItem(it *item, procErr error) {
 	// Work that failed during the join has reported itself already; an abort found only now still cascades. Before
 	// finishItem, so no younger item can pass this one through the ordering gate first.
 	effErr := r.settleOutcome(it, procErr)
-	r.finishItem(it)
+	r.finishItem(it, effErr)
 	if it.cancel != nil {
 		it.cancel(nil) // release the context; a child has none of its own (it shares its body's)
 	}

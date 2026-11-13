@@ -743,7 +743,7 @@ run). So an event is **recorded under the lock and delivered after it**:
   `addInFlight` / `addWorkers`), which appends a compact `obsEvent` to `run.events` if a hook wants that kind. With
   no observer this is a nil check;
 - every release of `mu` goes through `run.unlock`, which takes the buffer, unlocks, and calls the hooks on the same
-  goroutine. Buffers are pooled, so recording an event allocates nothing (the only allocation is `item.since`, once
+  goroutine. Buffers are pooled, so recording an event allocates nothing (the only allocation is `item.times`, once
   per item or lane child, when a `Released` hook is set);
 - `sync.Cond.Wait` releases `mu` by itself, so every wait goes through `run.wait`: with pending events it delivers
   them (`run.flush`) and returns without waiting, like a spurious wake-up (every caller re-checks its condition in
@@ -756,8 +756,12 @@ run). So an event is **recorded under the lock and delivered after it**:
 So a goroutine delivers exactly its own events, in order, and holds no lock while it does. Events of different
 goroutines are not ordered against each other. To make that harmless, each event carries the change **and** the
 level read under the lock: the sum of changes and the max of levels are exact in any order. Durations come from the
-run's clock (`obsNow`, read only when some hook takes a duration): `item.since[unit]` and `grabbed.since` are the
-start of `Held`, `taskCollection.queuedSince` and the `waitFrom` of `enterUnit` the start of `Waited`.
+run's clock (`obsNow`, read only when some hook takes a duration): `item.times[unit].since` and `grabbed.since` are
+the start of `Held`, `taskCollection.queuedSince` and the `waitFrom` of `enterUnit` the start of `Waited`. The
+`waitFrom` of the move that succeeds is also the end of `Worked`: `takeUnit` and `takeQueue` store it as
+`item.times[unit].left` for every unit the item moves on from (`markLeft`), and a unit released without it is one
+the item ended in, so it gets the item's outcome as `Err` (`finishItem`). Pool work has no `left`: its `Worked` is
+its `Held`, its `Err` the task's error.
 
 No event may be lost — a consumer's sums would stay wrong forever — so there is no drop path, and `observers.deliver`
 finishes the batch for the remaining hooks when one panics or calls `runtime.Goexit`, then re-panics with the first

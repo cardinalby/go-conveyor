@@ -17,7 +17,12 @@ c := conveyor.New(conveyor.WithObserver(conveyor.Observer{
     Released: func(e conveyor.ReleasedEvent) {
         node := e.Unit.String()
         metrics.UpDownCounter("conveyor.node.occupied", -e.Weight, "node", node)
+        if e.Err != nil {
+            metrics.Counter("conveyor.node.errors", 1, "node", node)
+            return
+        }
         metrics.Histogram("conveyor.node.held", e.Held, "node", node)
+        metrics.Histogram("conveyor.node.worked", e.Worked, "node", node)
     },
     Queued:   func(e conveyor.QueueEvent) { metrics.UpDownCounter("conveyor.node.queued", 1, "node", e.Unit.String()) },
     Dequeued: func(e conveyor.QueueEvent) { metrics.UpDownCounter("conveyor.node.queued", -1, "node", e.Unit.String()) },
@@ -39,7 +44,7 @@ Set only the hooks you need: a nil hook costs nothing. Pass `WithObserver` sever
 | `ItemStarted`    | an item is created                                      | `InFlight`                                 |
 | `ItemDone`       | an item completed, its `Defer` functions returned       | `InFlight`, `Duration`, `Err`              |
 | `Occupied`       | an item enters a node, or a task starts on a branch     | `Unit`, `Weight`, `Occupied`, `Waited`     |
-| `Released`       | that [weight](1_stages.md#weights-limit-by-size-not-by-count) is given back | `Unit`, `Weight`, `Occupied`, `Held` |
+| `Released`       | that [weight](1_stages.md#weights-limit-by-size-not-by-count) is given back | `Unit`, `Weight`, `Occupied`, `Held`, `Worked`, `Err` |
 | `Queued`         | an item steps into a waiting room, or work is queued on a branch | `Unit`, `Queued`                  |
 | `Dequeued`       | it stops waiting: admitted, handed out, canceled        | `Unit`, `Queued`                           |
 | `WorkersChanged` | a goroutine that runs items is started or exits         | `Delta`, `Live`                            |
@@ -51,6 +56,13 @@ Set only the hooks you need: a nil hook costs nothing. Pass `WithObserver` sever
 - `Held` is the time the weight was kept. It includes slots that items keep after they moved on: with `Retain`, or
   while a fan-out holds the previous stage (see
   [Backpressure](../reference/backpressure.md#slots-held-by-items-that-moved-on)).
+- `Worked` is the part of `Held` until the item began to move on: the node's own work. For a fan-out it includes the
+  wait for the item's tasks there. The rest, `Held - Worked`, is the time the item kept the slot after its work: it
+  waited for room in the next node, or a fan-out or `Retain` kept the slot. In the node where the item ended, and for
+  a pool task, `Worked` equals `Held`.
+- `Err` is set where the work ended: the item's outcome in the node it ended in, a task's error on its pool or lane.
+  It is `nil` for a node the item moved on from. The example counts errors per node and leaves them out of the
+  histograms: a timeout would make `Held` as long as the timeout.
 
 Field details: [OccupiedEvent](https://pkg.go.dev/github.com/cardinalby/go-conveyor#OccupiedEvent),
 [QueueEvent](https://pkg.go.dev/github.com/cardinalby/go-conveyor#QueueEvent).
@@ -96,13 +108,19 @@ level you got may not be the newest. The sum and the max are correct in any orde
 
 ## What to alert on
 
-- `Occupied >= Limit()`: the node is saturated.
+- `Occupied >= Limit()`: the node is saturated. `Worked` tells why:
+  - `Worked` close to `Held`: the node's own work is slow. This node is the bottleneck.
+  - `Worked` much less than `Held`: its items wait for a later node. Look further down the pipeline.
 - The queued sum never returns to 0, or `Waited` grows: the node is falling behind.
 
-Give that node more capacity with `SetLimit` or `SetQueueSize`. Both work on a running conveyor.
+The part of a node's capacity its own work uses is the sum of `Worked` over a period, divided by `Limit()` × the
+period.
 
-If **fetch** stays saturated while **dbsWrite** has free slots, items wait for a full pool: the pool's queued sum
-shows which one.
+Give the bottleneck node more capacity with `SetLimit` or `SetQueueSize`. Both work on a running conveyor.
+
+If **fetch** is saturated with a low `Worked` while **dbsWrite** has free slots, items wait for a full pool: by
+default a fan-out keeps the **fetch** slot until the item's first task starts. The pool's queued sum shows which
+pool is full.
 
 ---
 

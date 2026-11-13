@@ -156,7 +156,7 @@ func (r *run) newItem(no int64, scope int) *item {
 		queuedAt: -1,
 	}
 	if r.obs != nil && len(r.obs.released) > 0 {
-		it.since = make([]time.Duration, n)
+		it.times = make([]unitTimes, n)
 	}
 	list := &r.scopes[scope]
 	it.prev = list.tail
@@ -280,7 +280,7 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 			if r.canEnterQueue(it, target) {
 				// Only the waiting room is open: step aside (releasing the previous node) and wait for the node from
 				// there.
-				r.takeQueue(it, target)
+				r.takeQueue(it, target, waitFrom)
 				break
 			}
 			// Neither is open any more: a capacity dial (SetLimit, SetQueueSize) moved between the
@@ -299,8 +299,9 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 // room's rank and releases everything the item held behind it — which is the entire point of a waiting room, since
 // what it gives up the previous node for is the right to stand here. It deliberately does not mark u entered: the
 // item has not been in the node yet, so a move that fails while waiting here leaves the node still enterable.
-// Caller holds mu.
-func (r *run) takeQueue(it *item, u *unit) {
+// waitFrom is when the move began (see run.markLeft). Caller holds mu.
+func (r *run) takeQueue(it *item, u *unit, waitFrom time.Duration) {
+	r.markLeft(it, u.queueRank(), waitFrom)
 	// An item waits in one place at a time: a slot left in front of an earlier node by a failed move is given back.
 	r.leaveQueue(it, it.queuedAt)
 	r.addQueued(u.index, 1)
@@ -409,6 +410,7 @@ func (r *run) closeBody(it *item, w *taskGroup) error {
 // waiting, in enterUnit, or by a single check in tryEnterUnit). waitFrom is when the item began to wait for u (see
 // run.addOccupied). Caller holds mu.
 func (r *run) takeUnit(it *item, u *unit, publish bool, w int, waitFrom time.Duration) {
+	r.markLeft(it, u.rank, waitFrom)
 	r.occupy(it, u, publish, w, waitFrom)
 	if u.holdsUpstream() {
 		// The release admission would do is deferred: the token stays with the item until its initial batch has made
@@ -424,8 +426,8 @@ func (r *run) takeUnit(it *item, u *unit, publish bool, w int, waitFrom time.Dur
 // publish, else to the waiting room's (see enterUnit). Caller holds mu.
 func (r *run) occupy(it *item, u *unit, publish bool, w int, waitFrom time.Duration) {
 	since := r.addOccupied(u.index, w, waitFrom)
-	if it.since != nil {
-		it.since[u.index] = since
+	if it.times != nil {
+		it.times[u.index] = unitTimes{since: since, left: notLeft}
 	}
 	it.occupied[u.index] += w
 	it.entered[u.index] = true
@@ -449,9 +451,26 @@ func (r *run) occupySlot(it *item, j, w int, waitFrom time.Duration) time.Durati
 	return r.addOccupied(j, w, waitFrom)
 }
 
-func (r *run) releaseSlot(it *item, j, w int, since time.Duration) {
-	r.addReleased(j, w, since)
+func (r *run) releaseSlot(it *item, j, w int, since time.Duration, err error) {
+	r.addReleased(j, w, unitTimes{since: since, left: notLeft}, err)
 	it.occupied[j] -= w
+}
+
+// markLeft records that the item began a move at waitFrom (noWait: now): the end of the Worked of every unit of its
+// scope below beforeRank that it has not moved on from yet. Called once the move succeeds, so the wait of a failed
+// one stays in Worked. Caller holds mu.
+func (r *run) markLeft(it *item, beforeRank int, waitFrom time.Duration) {
+	if it.times == nil {
+		return
+	}
+	if waitFrom == noWait {
+		waitFrom = r.obsNow()
+	}
+	for _, u := range r.conveyor.scopeUnits[it.scope] {
+		if t := &it.times[u.index]; u.rank < beforeRank && t.left == notLeft {
+			t.left = waitFrom
+		}
+	}
 }
 
 // --- release ---
@@ -479,7 +498,7 @@ func (r *run) releaseBelow(it *item, beforeRank int) bool {
 		if it.isRetaining(u.index) || it.holdsUnit(u.index) {
 			continue
 		}
-		freed = r.freeUnit(it, u) || freed
+		freed = r.freeUnit(it, u, nil) || freed
 	}
 	return freed
 }
@@ -650,18 +669,19 @@ func (r *run) branchStarted(col *taskCollection, branchIdx int, started bool) {
 	}
 }
 
-// freeUnit releases every slot the item holds in unit u and reports whether it held any. Freeing a lane's start
-// gate pumps that lane: the next queued piece of work may start now. Caller holds mu and must broadcast.
-func (r *run) freeUnit(it *item, u *unit) bool {
+// freeUnit releases every slot the item holds in unit u and reports whether it held any. err is the item's outcome,
+// reported if it ended in u. Freeing a lane's start gate pumps that lane: the next queued piece of work may start
+// now. Caller holds mu and must broadcast.
+func (r *run) freeUnit(it *item, u *unit, err error) bool {
 	n := it.occupied[u.index]
 	if n == 0 {
 		return false
 	}
-	var since time.Duration
-	if it.since != nil {
-		since = it.since[u.index]
+	var t unitTimes
+	if it.times != nil {
+		t = it.times[u.index]
 	}
-	r.addReleased(u.index, n, since)
+	r.addReleased(u.index, n, t, err)
 	it.occupied[u.index] = 0
 	if u.kind == kindStart && u.branchSeries != nil {
 		r.pump(u.index)
@@ -677,7 +697,7 @@ func (r *run) freeUnit(it *item, u *unit) bool {
 // in the parent scope. By the time an item gets here completeItem has already waited for all of its task groups, so
 // those slots are gone — the wider sweep is a backstop that keeps the "no slot outlives its item" invariant true of
 // this function alone, rather than of the order its callers run in.
-func (r *run) finishItem(it *item) {
+func (r *run) finishItem(it *item, err error) {
 	// A Retain hold never released ends here; its slot is freed below.
 	it.stageHolds = nil
 	for _, h := range it.holds { // held units are swept below; held queued tokens are given back here
@@ -689,7 +709,7 @@ func (r *run) finishItem(it *item) {
 	it.holds = nil
 	r.leaveQueue(it, it.queuedAt) // an item canceled while waiting in front of a node still holds a queued slot
 	for _, u := range r.conveyor.units {
-		r.freeUnit(it, u)
+		r.freeUnit(it, u, err)
 	}
 	it.finished = true
 	r.unlink(it)
@@ -910,7 +930,7 @@ func (r *run) runWork(branchIdx int, g grabbed) {
 	err := g.fn(ctx)
 
 	r.mu.Lock()
-	r.releaseSlot(g.col.it, branchIdx, g.weight, g.since)
+	r.releaseSlot(g.col.it, branchIdx, g.weight, g.since, err)
 	g.col.group.workDone(err, g.col.branch.start)
 	r.cond.Broadcast()
 	r.unlock()
