@@ -1,6 +1,7 @@
 package conveyor
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -98,6 +99,14 @@ type ReleasedEvent struct {
 	// ItemDoneEvent; for lane work, the task's outcome); for a pool task, the error it returned. nil for a node the
 	// item moved on from. An item that ends while it waits in a waiting room ends in no node.
 	Err error
+	// Cause is why the context of the work was canceled, if it was when the work ended with Err: the TaskError of the
+	// first failed task at the fan-out the work belongs to (or at one around it, for work inside a lane), the item's
+	// error if the item failed while the work ran, or a ShutdownError if the conveyor aborted the item. A non-nil Cause
+	// means Err may only follow from the cancellation (a call cut mid-way can return any error), so count it apart from
+	// the node's own failures; Err is kept as is. If Err is the error of tasks the item or the lane work did not join,
+	// Cause is the Cause of the failed task. If Err is a ShutdownError, Cause equals it. nil when Err is nil, and for
+	// the error an item returned, in the node it ended in.
+	Cause error
 }
 
 // WorkersEvent reports a change of the number of worker goroutines that run the conveyor's own items. Lane children
@@ -182,6 +191,7 @@ type obsEvent struct {
 	dur   time.Duration // Waited, Held or Duration
 	work  time.Duration // Worked (obsReleased)
 	err   error         // the outcome (obsItemDone, obsReleased)
+	cause error         // Cause (obsReleased)
 }
 
 // eventBuf holds the events of one lock hold. Buffers are pooled, so recording an event costs no allocation.
@@ -332,6 +342,7 @@ func (o *observers) deliver(evs []obsEvent, pos *obsPos) {
 		case obsReleased:
 			pub := ReleasedEvent{
 				Unit: e.unit.handle(), Weight: e.delta, Occupied: e.level, Held: e.dur, Worked: e.work, Err: e.err,
+				Cause: e.cause,
 			}
 			for ; pos.hook < len(o.released); pos.hook++ {
 				o.released[pos.hook](pub)
@@ -394,20 +405,39 @@ func (r *run) addOccupied(j, w int, waitFrom time.Duration) time.Duration {
 }
 
 // addReleased gives weight w of unit j back. t.since is what addOccupied returned for that weight; err is the outcome
-// of what ended there, nil if the item moved on (t.left is set).
-func (r *run) addReleased(j, w int, t unitTimes, err error) {
+// of what ended there and cause the cause of its context (see run.workCause), both nil if the item moved on (t.left
+// is set). cause without err is dropped, and an abort is its own cause.
+func (r *run) addReleased(j, w int, t unitTimes, err, cause error) {
 	r.occupancy[j] -= w
-	if o := r.obs; o != nil && len(o.released) > 0 {
+	if r.wantsReleased() {
 		held := r.obsNow() - t.since
 		worked := held
 		if t.left != notLeft {
 			worked, err = t.left-t.since, nil
 		}
+		if err == nil {
+			cause = nil
+		} else if isShutdown(err) {
+			cause = err
+		}
 		r.record(obsEvent{
 			kind: obsReleased, unit: r.conveyor.units[j], delta: w, level: r.occupancy[j], dur: held, work: worked,
-			err: err,
+			err: err, cause: cause,
 		})
 	}
+}
+
+// wantsReleased reports whether a Released hook is set. Needs no lock.
+func (r *run) wantsReleased() bool { return r.obs != nil && len(r.obs.released) > 0 }
+
+// workCause is the cause of ctx, the context of work that has just returned err, for ReleasedEvent.Cause: nil if err
+// is nil or no Released hook is set. Read it before the conveyor reacts to the end of the work: the work's own
+// failure cancels ctx with its TaskError (see taskGroup.recordErr, run.itemFailed). Needs no lock.
+func (r *run) workCause(ctx context.Context, err error) error {
+	if err == nil || !r.wantsReleased() {
+		return nil
+	}
+	return context.Cause(ctx)
 }
 
 // addInFlight counts a root item in (delta +1) or out (-1, with its outcome err).

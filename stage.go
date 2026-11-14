@@ -215,7 +215,9 @@ func (c *conveyor) retainFor(ctx context.Context, u *unit, fn TaskFunc) TaskGrou
 	}
 	defer r.unlock()
 	if err := it.cancelCause(ctx); err != nil {
-		return finishedTaskGroup(r, it, err) // the item is canceled (on ctx or on its own context): do not run fn
+		// The item is canceled (on ctx or on its own context): do not run fn. Only a cancel of its own context is a
+		// cause; ctx may be a deadline the caller added.
+		return finishedTaskGroup(r, it, err, r.workCause(it.ctx, err))
 	}
 	checkInStage(it, u)
 	w := newTaskGroup(r, it)

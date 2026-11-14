@@ -185,12 +185,12 @@ func (it *item) hasLiveTaskGroups() bool {
 	return false
 }
 
-// firstUnjoinedErr returns the first error recorded on a task group the processor has not joined (see
-// taskGroup.joined): a TaskError, or an abort. Caller holds run.mu.
-func (it *item) firstUnjoinedErr() error {
+// firstUnjoined returns the first task group the processor has not joined (see taskGroup.joined) that has an error
+// recorded — a TaskError, or an abort — or nil. Caller holds run.mu.
+func (it *item) firstUnjoined() *taskGroup {
 	for _, w := range it.taskGroups {
 		if !w.joined && w.err != nil {
-			return w.err
+			return w
 		}
 	}
 	return nil

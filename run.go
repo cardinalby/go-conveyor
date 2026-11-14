@@ -314,7 +314,7 @@ func (r *run) worker() {
 		if it == nil {
 			return
 		}
-		r.completeItem(it, r.proc(it.ctx))
+		r.completeItem(it, r.proc(it.ctx), nil)
 	}
 }
 
@@ -363,7 +363,10 @@ func (r *run) acquireItem(arrived bool) *item {
 // counts now, not once the join below is over (see itemFailed), and so does a failure of unjoined work while the join
 // is running (see taskGroup.recordErr). An abort of a root item during a shutdown cancels every later item too (the
 // abort cascade), so no later item gets past it.
-func (r *run) completeItem(it *item, procErr error) {
+//
+// procCause is the cause of a lane child's context when its callback returned (see run.workCause); nil for a root
+// item, whose context can only have a ShutdownError then, which asAbort makes its outcome anyway.
+func (r *run) completeItem(it *item, procErr, procCause error) {
 	r.mu.Lock()
 	defer r.unlock()
 	procErr = it.asAbort(procErr)
@@ -377,7 +380,7 @@ func (r *run) completeItem(it *item, procErr error) {
 	}
 	// Called now for its effects only: a failure is reported and an abort cascades without waiting for the join. The
 	// outcome may still change during the join, so it is taken from the second call below.
-	_ = r.settleOutcome(it, procErr)
+	_, _ = r.settleOutcome(it, procErr, procCause)
 	r.cond.Broadcast()
 	// An open fan-out body is sealed: the processor's path into it is over, and an idle body finishes only once
 	// sealed, so the wait below would otherwise never end. It still grows from its own running work.
@@ -394,15 +397,15 @@ func (r *run) completeItem(it *item, procErr error) {
 
 	// Work that failed during the join has reported itself already; an abort found only now still cascades. Before
 	// finishItem, so no younger item can pass this one through the ordering gate first.
-	effErr := r.settleOutcome(it, procErr)
-	r.finishItem(it, effErr)
+	effErr, cause := r.settleOutcome(it, procErr, procCause)
+	r.finishItem(it, effErr, cause)
 	if it.cancel != nil {
 		it.cancel(nil) // release the context; a child has none of its own (it shares its body's)
 	}
 	if it.parentGroup != nil {
 		// Report the child's outcome to the task group that scheduled it — after its slots are freed, so a parent
 		// joining the task group sees the branch already released.
-		it.parentGroup.workDone(effErr, it.lane.start)
+		it.parentGroup.workDone(effErr, cause, it.lane.start)
 	} else {
 		if len(it.defers) > 0 {
 			r.runDefers(it, effErr)
@@ -430,26 +433,27 @@ func (r *run) runDefers(it *item, err error) {
 // settleOutcome computes the outcome of an item whose processor returned procErr — that error if it is a real
 // failure, else the first error of a task group the processor did not join, else procErr (nil or an abort) — and acts
 // on it: a failure is reported (itemFailed, once), and a root item's abort during a shutdown cancels every later item
-// (the abort cascade). Idempotent. Caller holds mu and must broadcast.
-func (r *run) settleOutcome(it *item, procErr error) error {
-	err := procErr
+// (the abort cascade). It also returns the outcome's ReleasedEvent.Cause, taken from the same source: procCause with
+// procErr, the task group's errCause with its error. Idempotent. Caller holds mu and must broadcast.
+func (r *run) settleOutcome(it *item, procErr, procCause error) (err, cause error) {
+	err, cause = procErr, procCause
 	if err == nil || isShutdown(err) {
-		if e := it.firstUnjoinedErr(); e != nil {
-			err = e
+		if w := it.firstUnjoined(); w != nil {
+			err, cause = w.err, w.errCause
 		}
 	}
 	if err != nil && !isShutdown(err) {
-		r.itemFailed(it, err)
+		r.itemFailed(it, err, cause)
 	} else if it.parentGroup == nil && err != nil && r.shutdownErr != nil {
 		r.cancelLater(it)
 	}
-	return err
+	return err, cause
 }
 
-// itemFailed reports the final failure of an item, once. A root item's failure goes to the run (failRoot); a child's
-// fails the body that created it, which cancels the body's other work and becomes its outcome. Caller holds mu and
-// must broadcast.
-func (r *run) itemFailed(it *item, err error) {
+// itemFailed reports the final failure err of an item, with its cause (see settleOutcome), once. A root item's failure
+// goes to the run (failRoot); a child's fails the body that created it, which cancels the body's other work and
+// becomes its outcome. Caller holds mu and must broadcast.
+func (r *run) itemFailed(it *item, err, cause error) {
 	if it.failReported {
 		return
 	}
@@ -458,7 +462,7 @@ func (r *run) itemFailed(it *item, err error) {
 		r.failRoot(it, err)
 		return
 	}
-	it.parentGroup.recordErr(err, it.lane.start)
+	it.parentGroup.recordErr(err, cause, it.lane.start)
 }
 
 // failRoot handles the real error of a root item: the first one is the trigger of the shutdown, a later one the first

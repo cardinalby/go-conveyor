@@ -617,6 +617,7 @@ func TestObserverWorkedKept(t *testing.T) {
 
 // TestObserverReleasedErr: Err is reported where the work ended. The node the item ended in gets the item's outcome,
 // a task its own error, and a node the item moved on from gets nil, also when it is released only as the item ends.
+// Nothing was canceled, so no Cause.
 func TestObserverReleasedErr(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -668,7 +669,426 @@ func TestObserverReleasedErr(t *testing.T) {
 				t.Errorf("%s: Held %v, Worked %v, Err %v; want Worked == Held, Err boom",
 					tc.name, e.Held, e.Worked, e.Err)
 			}
+			for _, e := range [][]ReleasedEvent{inA, inFo, inBr} {
+				if e[0].Cause != nil {
+					t.Errorf("%s: Cause = %v, want nil", e[0].Unit, e[0].Cause)
+				}
+			}
 		})
+	}
+}
+
+// causeBranches are the branch kinds the Cause tests run over: pool work reports the error its task returned, lane
+// work the outcome of its child item.
+var causeBranches = []struct {
+	name   string
+	branch func(fo FanOut, name string) Branch
+}{
+	{"pool", func(fo FanOut, name string) Branch { return fo.AddPool(WithName(name)) }},
+	{"lane", func(fo FanOut, name string) Branch { return fo.AddLane(WithName(name)) }},
+}
+
+// waitCanceled returns a task that reports its start on started, waits for its context to be canceled and returns
+// err: a call cut mid-way, which returns its own error with no context error in it.
+func waitCanceled(started chan<- struct{}, err error) func(context.Context, int) error {
+	return func(ctx context.Context, _ int) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return err
+	}
+}
+
+// TestObserverReleasedCauseSibling: the first failed task of a fan-out has no Cause. A sibling it canceled has its
+// TaskError as Cause, whatever it returned; a sibling that returns nil after the cancel has neither. The item ends in
+// the fan-out with its own error, so no Cause there.
+func TestObserverReleasedCauseSibling(t *testing.T) {
+	for _, tc := range causeBranches {
+		t.Run(tc.name, func(t *testing.T) {
+			boom, cut := errors.New("boom"), errors.New("cut")
+			log := newReleaseLog()
+			c := New(WithObserver(log.observer()))
+			fo := c.AddFanOut(WithName("fo"))
+			a, b, ok := tc.branch(fo, "a"), tc.branch(fo, "b"), tc.branch(fo, "ok")
+
+			started := make(chan struct{}, 2)
+			err := runOnce(t, c, func(ctx context.Context) error {
+				if err := fo.MoveTo(ctx); err != nil {
+					return err
+				}
+				err := fo.Schedule(ctx,
+					a.NewTasks(1, func(context.Context, int) error {
+						<-started // b and ok run, or the cancel would drop them before they start
+						<-started
+						return boom
+					}),
+					b.NewTasks(1, waitCanceled(started, cut)),
+					ok.NewTasks(1, waitCanceled(started, nil)),
+				)
+				if err != nil {
+					return err
+				}
+				return fo.Wait(ctx)
+			})
+			if !runFailedWith(err, boom) {
+				t.Fatalf("Run = %v, want boom", err)
+			}
+
+			inA, inB, inOK, inFo := log.of(a), log.of(b), log.of(ok), log.of(fo)
+			if len(inA) != 1 || len(inB) != 1 || len(inOK) != 1 || len(inFo) != 1 {
+				t.Fatalf("releases: %d of a, %d of b, %d of ok, %d of fo; want 1 each",
+					len(inA), len(inB), len(inOK), len(inFo))
+			}
+			if e := inA[0]; !errors.Is(e.Err, boom) || e.Cause != nil {
+				t.Errorf("a: Err %v, Cause %v; want boom, nil", e.Err, e.Cause)
+			}
+			var te TaskError
+			if e := inB[0]; !errors.Is(e.Err, cut) || !errors.As(e.Cause, &te) || te.Unit() != a ||
+				!errors.Is(e.Cause, boom) {
+				t.Errorf("b: Err %v, Cause %v; want cut, the TaskError of a", e.Err, e.Cause)
+			}
+			if e := inOK[0]; e.Err != nil || e.Cause != nil {
+				t.Errorf("ok: Err %v, Cause %v; want nil, nil", e.Err, e.Cause)
+			}
+			if e := inFo[0]; !errors.Is(e.Err, boom) || e.Cause != nil {
+				t.Errorf("fo, where the item ended: Err %v, Cause %v; want boom, nil", e.Err, e.Cause)
+			}
+		})
+	}
+}
+
+// TestObserverReleasedCauseItemFailed: work still running when its item fails has the item's error as Cause.
+func TestObserverReleasedCauseItemFailed(t *testing.T) {
+	for _, tc := range causeBranches {
+		t.Run(tc.name, func(t *testing.T) {
+			boom, cut := errors.New("boom"), errors.New("cut")
+			log := newReleaseLog()
+			c := New(WithObserver(log.observer()))
+			fo := c.AddFanOut(WithName("fo"))
+			br := tc.branch(fo, "br")
+
+			started := make(chan struct{}, 1)
+			err := runOnce(t, c, func(ctx context.Context) error {
+				if err := fo.MoveTo(ctx); err != nil {
+					return err
+				}
+				if err := fo.Schedule(ctx, br.NewTasks(1, waitCanceled(started, cut))); err != nil {
+					return err
+				}
+				<-started
+				return boom // without joining
+			})
+			if !runFailedWith(err, boom) {
+				t.Fatalf("Run = %v, want boom", err)
+			}
+
+			inBr, inFo := log.of(br), log.of(fo)
+			if len(inBr) != 1 || len(inFo) != 1 {
+				t.Fatalf("releases: %d of br, %d of fo; want 1 and 1", len(inBr), len(inFo))
+			}
+			if e := inBr[0]; !errors.Is(e.Err, cut) || !errors.Is(e.Cause, boom) {
+				t.Errorf("br: Err %v, Cause %v; want cut, boom", e.Err, e.Cause)
+			}
+			if e := inFo[0]; !errors.Is(e.Err, boom) || e.Cause != nil {
+				t.Errorf("fo, where the item ended: Err %v, Cause %v; want boom, nil", e.Err, e.Cause)
+			}
+		})
+	}
+}
+
+// TestObserverReleasedCauseShutdown: work the conveyor aborted has the ShutdownError as Cause. A pool task's Err stays
+// what it returned; lane work and the node the item ended in report the abort as Err too, and Cause equals it.
+func TestObserverReleasedCauseShutdown(t *testing.T) {
+	for _, tc := range causeBranches {
+		t.Run(tc.name, func(t *testing.T) {
+			cut := errors.New("cut")
+			log := newReleaseLog()
+			c := New(WithDrainTimeout(0), WithObserver(log.observer())) // cancel in-flight items at once
+			fo := c.AddFanOut(WithName("fo"))
+			br := tc.branch(fo, "br")
+
+			started := make(chan struct{}, 1)
+			stop, done := runAsync(c, func(ctx context.Context) error {
+				if itemNo(ctx) != 1 {
+					<-ctx.Done()
+					return nil
+				}
+				if err := fo.MoveTo(ctx); err != nil {
+					return err
+				}
+				if err := fo.Schedule(ctx, br.NewTasks(1, waitCanceled(started, cut))); err != nil {
+					return err
+				}
+				return fo.Wait(ctx)
+			})
+			<-started
+			stop(errors.New("stop"))
+			recvErr(t, "Run", done)
+
+			inBr, inFo := log.of(br), log.of(fo)
+			if len(inBr) != 1 || len(inFo) != 1 {
+				t.Fatalf("releases: %d of br, %d of fo; want 1 and 1", len(inBr), len(inFo))
+			}
+			var se ShutdownError
+			e := inBr[0]
+			if !errors.As(e.Cause, &se) {
+				t.Errorf("br: Cause = %v, want a ShutdownError", e.Cause)
+			}
+			if wantErr := map[string]error{"pool": cut, "lane": e.Cause}[tc.name]; e.Err != wantErr {
+				t.Errorf("br: Err = %v, want %v", e.Err, wantErr)
+			}
+			if e := inFo[0]; !errors.As(e.Err, &se) || e.Cause != e.Err {
+				t.Errorf("fo, where the item ended: Err %v, Cause %v; want the same ShutdownError", e.Err, e.Cause)
+			}
+		})
+	}
+}
+
+// TestObserverReleasedCauseAbortedItem: an aborted item with no tasks ends with the ShutdownError, whatever it
+// returned, and that is its Cause too. The node it moved on from has neither.
+func TestObserverReleasedCauseAbortedItem(t *testing.T) {
+	log := newReleaseLog()
+	c := New(WithDrainTimeout(0), WithObserver(log.observer())) // cancel in-flight items at once
+	s := c.AddStage(WithName("s"))
+
+	stop, done := runAsync(c, func(ctx context.Context) error {
+		if itemNo(ctx) != 1 {
+			<-ctx.Done()
+			return nil
+		}
+		if err := s.MoveTo(ctx); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return errors.New("cut") // a call cut mid-way
+	})
+	waitFor(t, "item 1 to enter s", func() bool { return occupancyOf(c, s) == 1 })
+	stop(errors.New("stop"))
+	recvErr(t, "Run", done)
+
+	inS := log.of(s)
+	if len(inS) != 1 {
+		t.Fatalf("releases of s: %d, want 1", len(inS))
+	}
+	var se ShutdownError
+	if e := inS[0]; !errors.As(e.Err, &se) || e.Cause != e.Err {
+		t.Errorf("s, where the item ended: Err %v, Cause %v; want the same ShutdownError", e.Err, e.Cause)
+	}
+	for _, e := range log.of(c.StartingStage()) { // item 1 moved on; a later item returned nil
+		if e.Err != nil || e.Cause != nil {
+			t.Errorf("start: Err %v, Cause %v; want nil, nil", e.Err, e.Cause)
+		}
+	}
+}
+
+// TestObserverReleasedCauseAbortInJoin: an item that returned nil and is aborted only then, while it waits for its
+// unjoined work, ends with the ShutdownError, and the node it ended in has it as Cause too.
+func TestObserverReleasedCauseAbortInJoin(t *testing.T) {
+	cut := errors.New("cut")
+	log := newReleaseLog()
+	c := New(WithDrainTimeout(0), WithObserver(log.observer())) // cancel in-flight items at once
+	fo := c.AddFanOut(WithName("fo"))
+	pool := fo.AddPool(WithName("pool"))
+	s := c.AddStage(WithName("s"))
+
+	started, returned := make(chan struct{}, 1), make(chan struct{})
+	stop, done := runAsync(c, func(ctx context.Context) error {
+		if itemNo(ctx) != 1 {
+			<-ctx.Done()
+			return nil
+		}
+		if err := fo.MoveTo(ctx); err != nil {
+			return err
+		}
+		if err := fo.Schedule(ctx, pool.NewTasks(1, waitCanceled(started, cut))); err != nil {
+			return err
+		}
+		_ = fo.Retain(ctx) // never joined
+		if err := s.MoveTo(ctx); err != nil {
+			return err
+		}
+		<-started
+		close(returned)
+		return nil
+	})
+	<-returned
+	stop(errors.New("stop"))
+	recvErr(t, "Run", done)
+
+	inFo, inPool, inS := log.of(fo), log.of(pool), log.of(s)
+	if len(inFo) != 1 || len(inPool) != 1 || len(inS) != 1 {
+		t.Fatalf("releases: %d of fo, %d of pool, %d of s; want 1 each", len(inFo), len(inPool), len(inS))
+	}
+	var se ShutdownError
+	if e := inFo[0]; e.Err != nil || e.Cause != nil {
+		t.Errorf("fo, which the item moved on from: Err %v, Cause %v; want nil, nil", e.Err, e.Cause)
+	}
+	if e := inPool[0]; !errors.Is(e.Err, cut) || !errors.As(e.Cause, &se) {
+		t.Errorf("pool: Err %v, Cause %v; want cut, a ShutdownError", e.Err, e.Cause)
+	}
+	if e := inS[0]; !errors.As(e.Err, &se) || e.Cause != e.Err {
+		t.Errorf("s, where the item ended: Err %v, Cause %v; want the same ShutdownError", e.Err, e.Cause)
+	}
+}
+
+// TestObserverReleasedCauseLaneUnjoined: lane work that ends with an error of its own work it did not join has the
+// Cause of that error. A sibling lane's failure cancels lane b's interior work: a task cut mid-way, or work dropped
+// before it ran. Either way the node b's child ended in has a's TaskError as Cause, not only the cut task. The
+// interior work runs on a pool, or on a lane, whose failure reaches b through its child item.
+func TestObserverReleasedCauseLaneUnjoined(t *testing.T) {
+	for _, br := range causeBranches {
+		for _, tc := range []struct {
+			name  string
+			tasks int   // on b's interior branch p (one at a time): the first runs, the others can only be dropped
+			cut   error // what the first one returns once canceled
+		}{
+			{"cut task", 1, errors.New("cut")},
+			{"dropped work", 2, nil},
+		} {
+			t.Run(br.name+"/"+tc.name, func(t *testing.T) {
+				testLaneUnjoinedCause(t, br.branch, tc.tasks, tc.cut)
+			})
+		}
+	}
+}
+
+// testLaneUnjoinedCause runs one case of TestObserverReleasedCauseLaneUnjoined: tasks pieces of work on b's interior
+// branch p, made by branch; the first returns cut once canceled.
+func testLaneUnjoinedCause(t *testing.T, branch func(FanOut, string) Branch, tasks int, cut error) {
+	boom := errors.New("boom")
+	log := newReleaseLog()
+	c := New(WithObserver(log.observer()))
+	fo := c.AddFanOut(WithName("fo"))
+	a, b := fo.AddLane(WithName("a")), fo.AddLane(WithName("b"))
+	ifo := b.AddFanOut(WithName("ifo"))
+	p := branch(ifo, "p")
+
+	started := make(chan struct{}, 1)
+	err := runOnce(t, c, func(ctx context.Context) error {
+		if err := fo.MoveTo(ctx); err != nil {
+			return err
+		}
+		err := fo.Schedule(ctx,
+			a.NewTasks(1, func(context.Context, int) error {
+				<-started // b's first interior task runs
+				return boom
+			}),
+			b.NewTasks(1, func(ctx context.Context, _ int) error {
+				if err := ifo.MoveTo(ctx); err != nil {
+					return err
+				}
+				return ifo.Schedule(ctx, p.NewTasks(tasks, func(ctx context.Context, i int) error {
+					if i > 0 {
+						t.Errorf("p task %d ran, want it dropped", i)
+						return nil
+					}
+					return waitCanceled(started, cut)(ctx, i)
+				})) // returns without joining
+			}),
+		)
+		if err != nil {
+			return err
+		}
+		return fo.Wait(ctx)
+	})
+	if !runFailedWith(err, boom) {
+		t.Fatalf("Run = %v, want boom", err)
+	}
+
+	inP, inIfo := log.of(p), log.of(ifo)
+	if len(inP) != 1 || len(inIfo) != 1 {
+		t.Fatalf("releases: %d of p, %d of ifo; want 1 and 1", len(inP), len(inIfo))
+	}
+	if e := inP[0]; !errors.Is(e.Err, cut) || (e.Err == nil) != (e.Cause == nil) {
+		t.Errorf("p: Err %v, Cause %v; want %v, and a Cause only with an Err", e.Err, e.Cause, cut)
+	}
+	e := inIfo[0]
+	var te TaskError
+	if e.Err == nil || !errors.As(e.Cause, &te) || te.Unit() != a || !errors.Is(e.Cause, boom) {
+		t.Errorf("ifo, where b's child ended: Err %v, Cause %v; want an Err with a's TaskError as Cause",
+			e.Err, e.Cause)
+	}
+	if cut != nil && !errors.Is(e.Err, cut) {
+		t.Errorf("ifo: Err = %v, want the TaskError of p", e.Err)
+	}
+}
+
+// TestObserverReleasedCauseUnjoinedFailureThenAbort: lane work whose own task failed before a shutdown and which then
+// returns the abort ends with that task's error and no Cause: the failure did not follow from the shutdown.
+func TestObserverReleasedCauseUnjoinedFailureThenAbort(t *testing.T) {
+	failed := errors.New("failed")
+	log := newReleaseLog()
+	c := New(WithDrainTimeout(0), WithObserver(log.observer())) // cancel in-flight items at once
+	fo := c.AddFanOut(WithName("fo"))
+	l := fo.AddLane(WithName("l"))
+	ls := l.AddStage(WithName("ls"))
+
+	ready := make(chan struct{})
+	stop, done := runAsync(c, func(ctx context.Context) error {
+		if itemNo(ctx) != 1 {
+			<-ctx.Done()
+			return nil
+		}
+		if err := fo.MoveTo(ctx); err != nil {
+			return err
+		}
+		err := fo.Schedule(ctx, l.NewTasks(1, func(ctx context.Context, _ int) error {
+			if err := ls.MoveTo(ctx); err != nil {
+				return err
+			}
+			w := ls.RetainFor(ctx, func(context.Context) error { return failed })
+			<-w.Finished() // failed, not joined
+			close(ready)
+			<-ctx.Done()
+			return context.Cause(ctx) // the abort
+		}))
+		if err != nil {
+			return err
+		}
+		return fo.Wait(ctx)
+	})
+	<-ready
+	stop(errors.New("stop"))
+	recvErr(t, "Run", done)
+
+	inLs := log.of(ls)
+	if len(inLs) != 1 {
+		t.Fatalf("releases of ls: %d, want 1", len(inLs))
+	}
+	if e := inLs[0]; !errors.Is(e.Err, failed) || e.Cause != nil {
+		t.Errorf("ls, where the lane work ended: Err %v, Cause %v; want failed, nil", e.Err, e.Cause)
+	}
+}
+
+// TestObserverReleasedCauseRetainForRefused: a RetainFor refused because the context of the call was canceled, not
+// the item's, fails the item with no Cause: nothing else stopped it.
+func TestObserverReleasedCauseRetainForRefused(t *testing.T) {
+	mine := errors.New("mine")
+	log := newReleaseLog()
+	c := New(WithObserver(log.observer()))
+	s := c.AddStage(WithName("s"))
+
+	err := runOnce(t, c, func(ctx context.Context) error {
+		if err := s.MoveTo(ctx); err != nil {
+			return err
+		}
+		callCtx, cancel := context.WithCancelCause(ctx)
+		cancel(mine)
+		_ = s.RetainFor(callCtx, func(context.Context) error {
+			t.Error("the task ran, want it refused")
+			return nil
+		})
+		return nil // not joined: the refusal is the item's error
+	})
+	if !runFailedWith(err, mine) {
+		t.Fatalf("Run = %v, want mine", err)
+	}
+
+	inS := log.of(s)
+	if len(inS) != 1 {
+		t.Fatalf("releases of s: %d, want 1", len(inS))
+	}
+	if e := inS[0]; !errors.Is(e.Err, mine) || e.Cause != nil {
+		t.Errorf("s, where the item ended: Err %v, Cause %v; want mine, nil", e.Err, e.Cause)
 	}
 }
 

@@ -18,7 +18,11 @@ c := conveyor.New(conveyor.WithObserver(conveyor.Observer{
         node := e.Unit.String()
         metrics.UpDownCounter("conveyor.node.occupied", -e.Weight, "node", node)
         if e.Err != nil {
-            metrics.Counter("conveyor.node.errors", 1, "node", node)
+            kind := "failed"
+            if e.Cause != nil {
+                kind = "canceled" // stopped by something else: another task failed, the item failed, a shutdown
+            }
+            metrics.Counter("conveyor.node.errors", 1, "node", node, "kind", kind)
             return
         }
         metrics.Histogram("conveyor.node.held", e.Held, "node", node)
@@ -44,7 +48,7 @@ Set only the hooks you need: a nil hook costs nothing. Pass `WithObserver` sever
 | `ItemStarted`    | an item is created                                      | `InFlight`                                 |
 | `ItemDone`       | an item completed, its `Defer` functions returned       | `InFlight`, `Duration`, `Err`              |
 | `Occupied`       | an item enters a node, or a task starts on a branch     | `Unit`, `Weight`, `Occupied`, `Waited`     |
-| `Released`       | that [weight](1_stages.md#weights-limit-by-size-not-by-count) is given back | `Unit`, `Weight`, `Occupied`, `Held`, `Worked`, `Err` |
+| `Released`       | that [weight](1_stages.md#weights-limit-by-size-not-by-count) is given back | `Unit`, `Weight`, `Occupied`, `Held`, `Worked`, `Err`, `Cause` |
 | `Queued`         | an item steps into a waiting room, or work is queued on a branch | `Unit`, `Queued`                  |
 | `Dequeued`       | it stops waiting: admitted, handed out, canceled        | `Unit`, `Queued`                           |
 | `WorkersChanged` | a goroutine that runs items is started or exits         | `Delta`, `Live`                            |
@@ -63,6 +67,11 @@ Set only the hooks you need: a nil hook costs nothing. Pass `WithObserver` sever
 - `Err` is set where the work ended: the item's outcome in the node it ended in, a task's error on its pool or lane.
   It is `nil` for a node the item moved on from. The example counts errors per node and leaves them out of the
   histograms: a timeout would make `Held` as long as the timeout.
+- `Cause` is why the work's context was canceled, if it was when the work ended with `Err`: the `TaskError` of
+  another task of the item, the item's error, or a `ShutdownError`. Then `Err` may only follow from the
+  cancellation: if `db1Write` fails, a `db2Write` call cut mid-way returns some driver error, with `Cause` set. The
+  example counts such errors as `canceled`, apart from the node's own failures. An error the item returns, also a
+  `TaskError` from `Wait` or `MoveTo`, has no `Cause`: it counts as `failed` in the node the item ended in.
 
 Field details: [OccupiedEvent](https://pkg.go.dev/github.com/cardinalby/go-conveyor#OccupiedEvent),
 [QueueEvent](https://pkg.go.dev/github.com/cardinalby/go-conveyor#QueueEvent).

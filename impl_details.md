@@ -511,11 +511,12 @@ fan-out from a move into another node, and is what `sealBody` indexes the body s
 
 `err` is the outcome a join reports. Two ways an error reaches it:
 
-- `recordErr(err, u)` — a task (or child item) of the task group returned an error; `u` is where it ran (a branch's
-  start gate, or the `RetainFor` stage). The error first goes through `item.asAbort`: after the conveyor canceled the
-  item it is the `ShutdownError`, stored as is and flagged `abandoned`, with no further effect. The first real error
-  wins, as `&taskError{unit: u.handle(), err}`, and cancels the body's context (errgroup-style: the body, never the
-  item). It replaces an abandonment cause stored earlier — the task group cannot be finished while its work is still
+- `recordErr(err, cause, u)` — a task (or child item) of the task group returned an error; `u` is where it ran (a
+  branch's start gate, or the `RetainFor` stage), `cause` what it read as its context's cause (kept as `errCause`, see
+  §12). The error first goes through `item.asAbort`: after the conveyor canceled the item it is the `ShutdownError`,
+  stored as is and flagged `abandoned`, with no further effect. The first real error wins, as
+  `&taskError{unit: u.handle(), err}`, and cancels the body's context (errgroup-style: the body, never the item). It
+  replaces an abandonment cause stored earlier — the task group cannot be finished while its work is still
   running, so nothing has read that cause as final — and is never replaced itself. If the item's processor has already
   returned and the task group is not joined, nobody can take the error any more: `itemFailed` fails the item now.
 - `recordAbandoned(cause)` — work was dropped without running because the item or the body was canceled. It records
@@ -577,7 +578,7 @@ group has no context of its own: its error only becomes its outcome.
 
 **The processor decides.** A join (§8) hands the outcome to the processor, and what it returns is the item's result:
 the `TaskError` (or any error) fails the item, nil lets it go on. A task group the processor never joined decides for
-it: its error is the item's error (`item.firstUnjoinedErr`).
+it: its error is the item's error (`item.firstUnjoined`).
 
 **Cancellation is judged by the item, not by the context passed.** `item.cancelCause` reads the cancellation cause
 of the item's own context first, then the call context's, then — for an `UntilShutdown` context once shutdown has
@@ -761,7 +762,15 @@ the start of `Held`, `taskCollection.queuedSince` and the `waitFrom` of `enterUn
 `waitFrom` of the move that succeeds is also the end of `Worked`: `takeUnit` and `takeQueue` store it as
 `item.times[unit].left` for every unit the item moves on from (`markLeft`), and a unit released without it is one
 the item ended in, so it gets the item's outcome as `Err` (`finishItem`). Pool work has no `left`: its `Worked` is
-its `Held`, its `Err` the task's error.
+its `Held`, its `Err` the task's error. `Cause` is `context.Cause` of the work's context, read (`workCause`) right
+after the callback returns with an error (`runWork`, `runRetain`), not under the lock: a later cancel — by the work's
+own failure in `workDone` or `itemFailed`, or by another — was not seen by the work. The cause then travels with its
+error: `recordErr` keeps it as `taskGroup.errCause`, and `settleOutcome` returns the pair of the outcome it picks —
+the processor's error with the cause read at its return (none for a root item, whose context can only carry a
+`ShutdownError` then), or the first unjoined task group's error with its `errCause`. A cancellation cause is its own
+cause: an abort (`addReleased`, for every release), abandoned work (`recordAbandoned`). A `RetainFor` refused on a canceled item takes the cause of the
+item's context, not of the call's (a deadline the caller added). Two tasks that fail on their own at once may both see
+the first one's `TaskError`: the same race `recordErr` resolves by taking the first error.
 
 No event may be lost — a consumer's sums would stay wrong forever — so there is no drop path, and `observers.deliver`
 finishes the batch for the remaining hooks when one panics or calls `runtime.Goexit`, then re-panics with the first

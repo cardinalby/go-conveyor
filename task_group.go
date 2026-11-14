@@ -74,6 +74,10 @@ type taskGroup struct {
 	// err is the outcome a join reports: the first real error of the task group's tasks as a *taskError, or, when the
 	// conveyor canceled the item, that cause as is (an abort).
 	err error
+	// errCause is the ReleasedEvent.Cause that goes with err when err becomes the item's outcome (see
+	// run.settleOutcome): the cause the failed task read when it returned (see run.workCause), or err itself when err
+	// is a cancellation cause.
+	errCause error
 	// joined records that a join reported the settled outcome to the processor — Wait on a finished task group,
 	// FanOut.Wait on an idle body, or the leave that closes it. From then on the processor decides; an error of a
 	// task group that is not joined fails the item. New root work in a body clears it.
@@ -105,13 +109,13 @@ func newTaskGroup(r *run, it *item) *taskGroup {
 	return w
 }
 
-// finishedTaskGroup returns a task group of it that is already complete, carrying err. It is used for the degenerate
-// cases that must still hand back a usable handle: a MoveTo that could not enter, and a RetainFor that declined to run
-// its task. The error is registered on the item, so ignoring the handle still fails the item (see TaskGroup). Caller
-// holds run.mu.
-func finishedTaskGroup(r *run, it *item, err error) *taskGroup {
+// finishedTaskGroup returns a task group of it that is already complete, carrying err with its cause (see errCause).
+// It is used for the degenerate cases that must still hand back a usable handle: a MoveTo that could not enter, and a
+// RetainFor that declined to run its task. The error is registered on the item, so ignoring the handle still fails the
+// item (see TaskGroup). Caller holds run.mu.
+func finishedTaskGroup(r *run, it *item, err, cause error) *taskGroup {
 	w := newTaskGroup(r, it)
-	w.err = err
+	w.err, w.errCause = err, cause
 	w.closeFinished()
 	return w
 }
@@ -171,13 +175,13 @@ func (w *taskGroup) sourceExhausted() {
 }
 
 // workStarted / workDone track one task (or child item) of the task group; u is the unit the task ran on (a branch's
-// start gate, or the stage of RetainFor). workDone records the task's error (see recordErr). The caller must
-// broadcast.
+// start gate, or the stage of RetainFor). workDone records the task's error and its cause (see recordErr). The caller
+// must broadcast.
 func (w *taskGroup) workStarted() { w.running++ }
 
-func (w *taskGroup) workDone(err error, u *unit) {
+func (w *taskGroup) workDone(err, cause error, u *unit) {
 	w.running--
-	w.recordErr(err, u)
+	w.recordErr(err, cause, u)
 	w.settle()
 }
 
@@ -188,8 +192,9 @@ func (w *taskGroup) workDone(err error, u *unit) {
 // finished here (this task was still running), so nothing has read the earlier value as final.
 //
 // If the processor has already returned without joining the task group, nobody can take the error any more: the item
-// fails with it now (see run.itemFailed). The caller must broadcast.
-func (w *taskGroup) recordErr(err error, u *unit) {
+// fails with it now (see run.itemFailed). cause is the cause the task read when it returned, kept with its error (see
+// errCause). The caller must broadcast.
+func (w *taskGroup) recordErr(err, cause error, u *unit) {
 	if w.it != nil {
 		err = w.it.asAbort(err)
 	}
@@ -197,16 +202,16 @@ func (w *taskGroup) recordErr(err error, u *unit) {
 		return
 	}
 	if isShutdown(err) {
-		w.err, w.abandoned = err, true
+		w.err, w.errCause, w.abandoned = err, err, true
 		return
 	}
 	te := &taskError{unit: u.handle(), err: err}
-	w.err, w.abandoned = te, false
+	w.err, w.errCause, w.abandoned = te, cause, false
 	if w.cancel != nil {
 		w.cancel(te)
 	}
 	if it := w.it; it != nil && it.returned && !w.joined {
-		w.run.itemFailed(it, te)
+		w.run.itemFailed(it, te, cause)
 	}
 }
 
@@ -224,7 +229,7 @@ func (w *taskGroup) recordAbandoned(cause error) {
 	if w.err != nil || cause == nil {
 		return
 	}
-	w.err = cause
+	w.err, w.errCause = cause, cause
 	w.abandoned = true
 }
 

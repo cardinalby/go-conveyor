@@ -155,7 +155,7 @@ func (r *run) newItem(no int64, scope int) *item {
 		body:     make([]bodyState, n),
 		queuedAt: -1,
 	}
-	if r.obs != nil && len(r.obs.released) > 0 {
+	if r.wantsReleased() {
 		it.times = make([]unitTimes, n)
 	}
 	list := &r.scopes[scope]
@@ -445,14 +445,14 @@ func (r *run) occupy(it *item, u *unit, publish bool, w int, waitFrom time.Durat
 
 // occupySlot / releaseSlot take/return w slots of unit j for it without touching rank or entered — used for pool
 // slots held on behalf of a running task (caller holds mu). occupySlot returns the since that releaseSlot wants (see
-// run.addOccupied).
+// run.addOccupied); releaseSlot takes the task's error and the cause of its context (see run.workCause).
 func (r *run) occupySlot(it *item, j, w int, waitFrom time.Duration) time.Duration {
 	it.occupied[j] += w
 	return r.addOccupied(j, w, waitFrom)
 }
 
-func (r *run) releaseSlot(it *item, j, w int, since time.Duration, err error) {
-	r.addReleased(j, w, unitTimes{since: since, left: notLeft}, err)
+func (r *run) releaseSlot(it *item, j, w int, since time.Duration, err, cause error) {
+	r.addReleased(j, w, unitTimes{since: since, left: notLeft}, err, cause)
 	it.occupied[j] -= w
 }
 
@@ -498,7 +498,7 @@ func (r *run) releaseBelow(it *item, beforeRank int) bool {
 		if it.isRetaining(u.index) || it.holdsUnit(u.index) {
 			continue
 		}
-		freed = r.freeUnit(it, u, nil) || freed
+		freed = r.freeUnit(it, u, nil, nil) || freed
 	}
 	return freed
 }
@@ -669,10 +669,10 @@ func (r *run) branchStarted(col *taskCollection, branchIdx int, started bool) {
 	}
 }
 
-// freeUnit releases every slot the item holds in unit u and reports whether it held any. err is the item's outcome,
-// reported if it ended in u. Freeing a lane's start gate pumps that lane: the next queued piece of work may start
-// now. Caller holds mu and must broadcast.
-func (r *run) freeUnit(it *item, u *unit, err error) bool {
+// freeUnit releases every slot the item holds in unit u and reports whether it held any. err is the item's outcome
+// and cause its ReleasedEvent.Cause, both reported if it ended in u. Freeing a lane's start gate pumps that lane: the
+// next queued piece of work may start now. Caller holds mu and must broadcast.
+func (r *run) freeUnit(it *item, u *unit, err, cause error) bool {
 	n := it.occupied[u.index]
 	if n == 0 {
 		return false
@@ -681,7 +681,7 @@ func (r *run) freeUnit(it *item, u *unit, err error) bool {
 	if it.times != nil {
 		t = it.times[u.index]
 	}
-	r.addReleased(u.index, n, t, err)
+	r.addReleased(u.index, n, t, err, cause)
 	it.occupied[u.index] = 0
 	if u.kind == kindStart && u.branchSeries != nil {
 		r.pump(u.index)
@@ -689,15 +689,16 @@ func (r *run) freeUnit(it *item, u *unit, err error) bool {
 	return true
 }
 
-// finishItem releases every slot the item still holds, marks it finished and unlinks it from its scope's list.
-// Like the other mutations it can unblock waiters, so the caller must broadcast. Caller holds mu.
+// finishItem releases every slot the item still holds, marks it finished and unlinks it from its scope's list; err
+// and cause go to the unit it ended in (see freeUnit). Like the other mutations it can unblock waiters, so the caller
+// must broadcast. Caller holds mu.
 //
 // It sweeps every unit of the conveyor, not just its own scope's (as releaseBelow does), because an item can hold a
 // slot outside its scope: pool work cannot travel, so startWork charges its slot to the scheduling item, which lives
 // in the parent scope. By the time an item gets here completeItem has already waited for all of its task groups, so
 // those slots are gone — the wider sweep is a backstop that keeps the "no slot outlives its item" invariant true of
 // this function alone, rather than of the order its callers run in.
-func (r *run) finishItem(it *item, err error) {
+func (r *run) finishItem(it *item, err, cause error) {
 	// A Retain hold never released ends here; its slot is freed below.
 	it.stageHolds = nil
 	for _, h := range it.holds { // held units are swept below; held queued tokens are given back here
@@ -709,7 +710,7 @@ func (r *run) finishItem(it *item, err error) {
 	it.holds = nil
 	r.leaveQueue(it, it.queuedAt) // an item canceled while waiting in front of a node still holds a queued slot
 	for _, u := range r.conveyor.units {
-		r.freeUnit(it, u, err)
+		r.freeUnit(it, u, err, cause)
 	}
 	it.finished = true
 	r.unlink(it)
@@ -920,7 +921,8 @@ func (r *run) branchWorker(branchIdx int, g grabbed) {
 // frees its slot and reports to the task group directly. Not holding mu.
 func (r *run) runWork(branchIdx int, g grabbed) {
 	if g.child != nil {
-		r.completeItem(g.child, g.fn(g.child.ctx))
+		err := g.fn(g.child.ctx)
+		r.completeItem(g.child, err, r.workCause(g.child.ctx, err))
 		return
 	}
 	r.mu.Lock()
@@ -928,10 +930,11 @@ func (r *run) runWork(branchIdx int, g grabbed) {
 	r.unlock()
 
 	err := g.fn(ctx)
+	cause := r.workCause(ctx, err) // now, not under mu: a later cancel (its own failure's, in workDone) was not seen
 
 	r.mu.Lock()
-	r.releaseSlot(g.col.it, branchIdx, g.weight, g.since, err)
-	g.col.group.workDone(err, g.col.branch.start)
+	r.releaseSlot(g.col.it, branchIdx, g.weight, g.since, err, cause)
+	g.col.group.workDone(err, cause, g.col.branch.start)
 	r.cond.Broadcast()
 	r.unlock()
 }
@@ -956,10 +959,12 @@ func (r *run) releaseStageHold(it *item, h *stageHold) {
 // group was holding (see taskGroup.releaseRetained — the same path a retained fan-out's slot takes). Not holding mu
 // while the task runs.
 func (r *run) runRetain(w *taskGroup, fn TaskFunc) {
-	err := fn(withRetainTask(w.ctx, w.retainUnit))
+	ctx := withRetainTask(w.ctx, w.retainUnit)
+	err := fn(ctx)
+	cause := r.workCause(ctx, err) // as in runWork
 
 	r.mu.Lock()
-	w.workDone(err, w.retainUnit)
+	w.workDone(err, cause, w.retainUnit)
 	r.cond.Broadcast()
 	r.unlock()
 }
