@@ -37,7 +37,8 @@ type FanOut interface {
 
 	// MoveTo advances the item into this fan-out. It blocks until it is the item's turn and its weight fits the
 	// fan-out's limit: 1 by default, or WithWeight(w) — then it waits until w fits, or until the fan-out is empty,
-	// and the items behind wait with it. Pool capacity does not gate entry.
+	// and the items behind wait with it. Pass a DynamicWeight instead if the weight may change while the item waits.
+	// Pool capacity does not gate entry.
 	//
 	// Work prepared with Schedule before entering becomes the item's initial batch and may start before MoveTo
 	// returns. Otherwise the item enters with an empty body, and the first Schedule after entry is the initial batch.
@@ -55,9 +56,10 @@ type FanOut interface {
 	// re-entering this node, or a node outside the item's own series.
 	MoveTo(ctx context.Context, opts ...MoveOption) error
 
-	// TryMoveTo is MoveTo without waiting: it enters the fan-out only if its weight (1, or WithWeight) fits right
-	// now, and reports whether it did. It bypasses the waiting room and never jumps an item already waiting there.
-	// Busy pools do not make it decline; entering may keep the previous node's slot instead (see SetBackpressure).
+	// TryMoveTo is MoveTo without waiting: it enters the fan-out only if its weight (1, WithWeight, or a
+	// DynamicWeight) fits right now, and reports whether it did. It bypasses the waiting room and never jumps an item
+	// already waiting there. Busy pools do not make it decline; entering may keep the previous node's slot instead
+	// (see SetBackpressure).
 	//
 	// When entered is false nothing happened: the item stays where it is, and work prepared with Schedule stays
 	// prepared for a later attempt or a MoveTo. A canceled item returns (false, its cancellation cause). Leaving a
@@ -260,7 +262,7 @@ func (f *fanOut) MoveTo(ctx context.Context, opts ...MoveOption) error {
 	// until this item has — the activation of its prepared work (below, in the same lock hold), its first Schedule,
 	// its leave or its Retain publishes — so their work stays in item order. Admission publishes the waiting room's
 	// rank instead, so the item behind may step aside meanwhile.
-	if err := r.enterUnit(ctx, it, f.node, false, cfg.weight); err != nil {
+	if err := r.enterUnit(ctx, it, f.node, false, cfg); err != nil {
 		return fmt.Errorf("move to %s: %w", f, err)
 	}
 	r.activateDormant(it, r.newBody(it, f), f)
@@ -278,7 +280,7 @@ func (f *fanOut) TryMoveTo(ctx context.Context, opts ...MoveOption) (entered boo
 	defer r.unlock()
 	r.checkEnterOrder(it, f.node) // panics on backward / repeat entry (misuse)
 	// publish == false for the same reason as in MoveTo: the door stays closed until this item schedules.
-	entered, err = r.tryEnterUnit(it, f.node, false, cfg.weight)
+	entered, err = r.tryEnterUnit(it, f.node, false, cfg)
 	if err != nil || !entered {
 		return false, err // declined: prepared work, if any, stays dormant and untouched
 	}

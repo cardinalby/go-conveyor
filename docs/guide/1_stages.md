@@ -73,6 +73,8 @@ if err := fetch.MoveTo(ctx, conveyor.WithWeight(len(batch))); err != nil {
 - An empty stage admits an item heavier than its limit, alone. A batch of 500 messages still gets through.
 - The weight applies to this stage only. `write.MoveTo(ctx)` takes 1 slot again.
 - A waiting room counts items, not weight.
+- `WithWeight` is read at the call. If the batch still grows while the item waits, pass a
+  [DynamicWeight](../patterns.md#grow-a-batch-while-the-next-stage-is-full) instead.
 
 ## Change limits at runtime
 

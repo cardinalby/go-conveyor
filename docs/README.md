@@ -14,7 +14,8 @@
 ## Patterns
 
 [Recipes by problem](patterns.md): rounds, follow-ups, a final step after a group of tasks, load then compute,
-weighted tasks, `Retain`, `RetainFor`, `TryMoveTo`, dead-letter queues, partial batches on shutdown, `Defer`.
+weighted tasks, `Retain`, `RetainFor`, growing batches, `TryMoveTo`, dead-letter queues, partial batches on shutdown,
+`Defer`.
 
 ## Reference
 
@@ -37,7 +38,7 @@ weighted tasks, `Retain`, `RetainFor`, `TryMoveTo`, dead-letter queues, partial 
 | read stage    | the implicit first stage: the code before the first `MoveTo`, one item at a time          |
 | slot          | one unit of a node's limit (`SetLimit`)                                                   |
 | waiting room  | a queue in front of a node (`SetQueueSize`)                                               |
-| weight        | how many slots an item or task takes (`WithWeight`), 1 by default                         |
+| weight        | how many slots an item or task takes (`WithWeight`, `DynamicWeight`), 1 by default        |
 | fan-out       | a node whose tasks run in parallel on branches (`AddFanOut`)                              |
 | branch        | a pool or a lane of a fan-out                                                             |
 | pool          | a branch where a task runs in one step (`AddPool`)                                        |

@@ -183,13 +183,31 @@ func newTaskConfig(opts []TaskOption) taskConfig {
 	return cfg
 }
 
-// MoveOption configures one MoveTo or TryMoveTo call. WithWeight is the only one.
+// MoveOption configures one MoveTo or TryMoveTo call: WithWeight, or a DynamicWeight. Both set the item's weight, so
+// the last one passed wins.
 type MoveOption interface {
 	applyToMoveCfg(*moveConfig)
 }
 
 type moveConfig struct {
 	weight int
+	// dyn, if set, is where the weight is read from at every admission check, instead of weight.
+	dyn *DynamicWeight
+}
+
+// load returns the weight the move takes if it is admitted now. Caller holds run.mu.
+func (c moveConfig) load() int {
+	if c.dyn != nil {
+		return c.dyn.Weight()
+	}
+	return c.weight
+}
+
+// entered tells a DynamicWeight that the item was admitted with weight w (see DynamicWeight.fix). Caller holds run.mu.
+func (c moveConfig) entered(w int) {
+	if c.dyn != nil {
+		c.dyn.fix(w)
+	}
 }
 
 func newMoveConfig(opts []MoveOption) moveConfig {
@@ -215,6 +233,8 @@ type WeightOption interface {
 // As a TaskOption (NewTask, NewTasks) it weighs each task of the pool, or each child at the lane's entrance. As a
 // MoveOption (MoveTo, TryMoveTo) it weighs the item in the stage or fan-out it enters; the weight is held until the
 // item moves on, and a Retain, RetainFor or FanOut.Retain keeps all of it. A w below 1 panics.
+//
+// The weight is fixed at the call. For an item that changes while it waits to enter, see DynamicWeight.
 func WithWeight(w int) WeightOption {
 	if w < 1 {
 		panic(fmt.Errorf("WithWeight(%d): %w: want >= 1", w, errInvalidValue))
@@ -225,4 +245,4 @@ func WithWeight(w int) WeightOption {
 type weightOption int
 
 func (o weightOption) applyToTaskCfg(c *taskConfig) { c.weight = int(o) }
-func (o weightOption) applyToMoveCfg(c *moveConfig) { c.weight = int(o) }
+func (o weightOption) applyToMoveCfg(c *moveConfig) { c.weight, c.dyn = int(o), nil }

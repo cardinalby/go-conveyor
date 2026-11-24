@@ -52,16 +52,17 @@ type Stage interface {
 	// returns their TaskError, if any, without entering (see FanOut).
 	//
 	// The item takes 1 of the stage's limit, or WithWeight(w) of it: then it waits until w fits, or until the
-	// stage is empty, and the items behind wait with it. The weight is held until the item moves on.
+	// stage is empty, and the items behind wait with it. The weight is held until the item moves on. Pass a
+	// DynamicWeight instead if the weight may change while the item waits.
 	//
 	// It returns ErrForeignContext, ErrStaleContext, or the item's cancellation cause — whether the cancellation is
 	// visible on ctx or only on the item's own context (see ItemProcessor). It panics on misuse: moving backward,
 	// re-entering an already-entered stage, or a handle from another conveyor or series.
 	MoveTo(ctx context.Context, opts ...MoveOption) error
 
-	// TryMoveTo is MoveTo without waiting: it enters the stage only if its weight (1, or WithWeight) fits right
-	// now, and reports whether it did. Use it to make a stage optional under load — skip it, or take a different
-	// path — instead of queueing.
+	// TryMoveTo is MoveTo without waiting: it enters the stage only if its weight (1, WithWeight, or a
+	// DynamicWeight) fits right now, and reports whether it did. Use it to make a stage optional under load — skip
+	// it, or take a different path — instead of queueing.
 	//
 	// entered == false means nothing happened: the item stays where it is and the stage remains unentered, so it
 	// may be tried again or entered later with a blocking MoveTo. It bypasses the stage's waiting room
@@ -130,7 +131,7 @@ func (s *stage) MoveTo(ctx context.Context, opts ...MoveOption) error {
 	}
 	defer r.unlock()
 	r.checkEnterOrder(it, s.work) // panics on backward / repeat entry (misuse)
-	if err := r.enterUnit(ctx, it, s.work, true, cfg.weight); err != nil {
+	if err := r.enterUnit(ctx, it, s.work, true, cfg); err != nil {
 		return fmt.Errorf("move to %s: %w", s, err)
 	}
 	return nil
@@ -146,7 +147,7 @@ func (s *stage) TryMoveTo(ctx context.Context, opts ...MoveOption) (bool, error)
 	}
 	defer r.unlock()
 	r.checkEnterOrder(it, s.work) // panics on backward / repeat entry (misuse)
-	return r.tryEnterUnit(it, s.work, true, cfg.weight)
+	return r.tryEnterUnit(it, s.work, true, cfg)
 }
 
 func (s *stage) SetLimit(limit int) Stage {

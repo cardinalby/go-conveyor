@@ -109,10 +109,14 @@ func propWeight(rnd *rand.Rand) int {
 	return 1 + rnd.Intn(4)
 }
 
-// weightOpts is the MoveOption list for weight w: none for the default, so the plain path stays exercised.
+// weightOpts is the MoveOption list for weight w: none for the default, so the plain path stays exercised, and a
+// DynamicWeight for an even w, so every scenario also moves with one.
 func weightOpts(w int) []MoveOption {
-	if w == 1 {
+	switch {
+	case w == 1:
 		return nil
+	case w%2 == 0:
+		return []MoveOption{NewDynamicWeight(w)}
 	}
 	return []MoveOption{WithWeight(w)}
 }
@@ -220,16 +224,17 @@ type mover interface {
 // — the item's body is still busy, or the target has no room for w — must leave the item exactly where it was, so the
 // MoveTo that follows still works.
 func moveTo(ctx context.Context, m mover, try bool, w int, groups []TaskGroup) error {
+	opts := weightOpts(w) // one list for both calls: a declined try leaves a DynamicWeight usable
 	entered := false
 	if try {
 		var err error
-		entered, err = m.TryMoveTo(ctx, weightOpts(w)...)
+		entered, err = m.TryMoveTo(ctx, opts...)
 		if err != nil {
 			return err
 		}
 	}
 	if !entered {
-		if err := m.MoveTo(ctx, weightOpts(w)...); err != nil {
+		if err := m.MoveTo(ctx, opts...); err != nil {
 			return err
 		}
 	}

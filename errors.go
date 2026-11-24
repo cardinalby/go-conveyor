@@ -228,9 +228,9 @@ var (
 	// are entered once per item).
 	errNodeAlreadyEntered = errors.New("nodes are entered once per item")
 
-	// errInvalidValue is panicked with by the setters and constructors given a value outside their range: SetLimit
-	// or WithWeight below 1, SetQueueSize or SetItemLimit below 0, an unknown backpressure mode, NewTasks with a
-	// negative count.
+	// errInvalidValue is panicked with by the setters and constructors given a value outside their range: SetLimit,
+	// WithWeight or a DynamicWeight below 1 (or a nil one), SetQueueSize or SetItemLimit below 0, an unknown
+	// backpressure mode, NewTasks with a negative count.
 	errInvalidValue = errors.New("value out of range")
 
 	// errNilTaskFunc flags a nil callback. The constructors (NewTask, NewTasks), RetainFor and Defer panic with it.
@@ -239,6 +239,10 @@ var (
 	// errTaskReused is panicked with by FanOut.Schedule when a Task is submitted twice (tasks are lazy, stateful and
 	// single-use).
 	errTaskReused = errors.New("tasks are single-use")
+
+	// errWeightReused is panicked with by MoveTo and TryMoveTo given a DynamicWeight an item has already entered a node
+	// with, or one that another move is in progress with (a DynamicWeight serves one entry).
+	errWeightReused = errors.New("a dynamic weight serves one entry")
 
 	// errForeignTaskGroup is panicked with when TaskGroup.Wait is called with the context of an item that did not
 	// create the task group (or on a nil task group). A task group is only meaningful to its own item.

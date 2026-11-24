@@ -196,6 +196,17 @@ the call's: a retry from the waiting room may bring another, and the one that is
 charged (`takeUnit(it, u, publish, w)` → `occupy`). `tryEnterUnit` asks `canEnter` with `w` once, so a non-waiting
 entry with a weight enters only if that weight fits right now.
 
+**`DynamicWeight`** is a weight read at every admission check instead of once at the call (`moveConfig.load`).
+`enterUnit` keeps the weight of its last check; `waitUntil` returns with `mu` held since the check that passed, so
+`takeUnit` charges exactly that weight, and `fix` writes it back and marks the object entered. A `Set` between the
+check and the take is therefore treated as one after the entry — no run state changed in between, so the two cannot
+be told apart. `Set` runs under the object's own mutex, never under `run.mu`, so a reader that calls it per message
+does not contend with the run. Only a lower weight can admit a waiting move, so only that broadcasts, to the run the
+move bound for the duration of the call (`attach` / `detach`). Lock order is `run.mu` → `DynamicWeight.mu`; `Set`
+releases its mutex before it takes `run.mu`. The weight is frozen at entry on purpose: re-weighing an item inside a
+node would need a second `Occupied` event per entry and would let an item grow past the limit without waiting. One
+object serves one entry (`errWeightReused`), which keeps that option open.
+
 `enterUnit` is the blocking move:
 
 1. `joinPending` — if the item is in a fan-out with an open body, wait for that body to go **idle** (nothing queued,
@@ -684,11 +695,12 @@ static wiring or a dynamic per-item contract violation is irrelevant.
 - **Panic**, with unexported sentinels (`errInvalidUnit`, `errWrongScope`, `errCannotMove`, `errConveyorRunning`,
   `errConveyorFinalized`, `errStageNotEntered`, `errNothingToRetain`, `errBodyClosed`, `errWorkRetained`,
   `errWrongEnterOrder`, `errNodeAlreadyEntered`, `errInvalidValue`, `errNilTaskFunc`, `errTaskReused`,
-  `errForeignTaskGroup`): builder calls
+  `errWeightReused`, `errForeignTaskGroup`): builder calls
   on a running or finalized conveyor; a handle from another conveyor, or one used with a context from another
   conveyor; a node outside the item's series; moving backward or re-entering a node; `Retain` / `RetainFor` / `Wait` on a node
   the item is not in, `Retain` with a context that carries no item, or `Schedule` for a fan-out the item has passed; `Schedule` / `Wait` through the item's
   own path at a body that is closed or retained; a task calling `Schedule` for a fan-out it does not run under; a resubmitted `Task`; a
+  `DynamicWeight` passed to a move after an item entered with it, or while another move waits with it; a
   foreign task group; a node call with a `RetainFor` task's context, a move or a `Wait` attempted from a pool's
   non-movable work, or a lane child's `Wait` on its parent's
   fan-out (`errWrongScope`). They are unexported because a caller must not branch on them — they exist so the
@@ -706,7 +718,8 @@ benign: a context outliving its owner, like a closed-channel receive. A **foreig
 cleanly declinable one, not a memory-unsafe wiring bug like a foreign *handle*. A nil callback makes the
 constructors and `RetainFor` panic (`RetainFor` checks it first, so the panic is at the call site, never in the task
 goroutine). An out-of-range value panics the setters (`SetLimit` < 1, `SetQueueSize` / `SetItemLimit` < 0, an
-unknown backpressure mode) and `NewTasks` (count < 0) with `errInvalidValue`.
+unknown backpressure mode), the weights (`WithWeight`, `NewDynamicWeight`, `DynamicWeight.Set` < 1) and `NewTasks`
+(count < 0) with `errInvalidValue`.
 
 ## 11. Dynamic capacity
 

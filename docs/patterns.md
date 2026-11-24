@@ -16,6 +16,7 @@ Recipes by problem. Read the [guide](README.md#guide) first: the recipes use its
 | move on while the fan-out's tasks still run              | [FanOut.Retain](#move-on-while-tasks-run-fanoutretain)             |
 | keep exclusive access to a resource across two steps     | [Retain](#keep-a-stage-for-later-work-retain)                      |
 | finish a stage's work in the background                  | [RetainFor](#finish-a-stages-work-in-the-background-retainfor)     |
+| take more messages while the next stage is full          | [grow a batch](#grow-a-batch-while-the-next-stage-is-full)         |
 | skip an optional step under load                         | [TryMoveTo](#skip-a-step-under-load-trymoveto)                     |
 | send a bad message to a dead-letter queue and commit     | [handle the TaskError](#send-a-bad-message-to-a-dead-letter-queue) |
 | drop items that haven't started side effects on shutdown | [UntilShutdown](guide/3_shutdown.md#untilshutdown)                 |
@@ -321,6 +322,72 @@ if err := db1Group.Wait(ctx); err != nil { // returns the task's error as a Task
 - Call `db1Group.Wait` before `commit.MoveTo` to wait in **db2** instead of **commit**.
 - If the item never calls `Wait`, a task error fails the item when the ItemProcessor returns.
 - The task's `ctx` is canceled when the ItemProcessor returns an error. Return nil to let the task finish.
+
+### Grow a batch while the next stage is full
+
+**Problem**: **fetch** is full, so the item waits at its door with a closed batch. Messages that arrive meanwhile wait
+for the next batch.
+**Shape**: while `MoveTo` waits, a `RetainFor` task on the read stage reads more messages. A
+[DynamicWeight](https://pkg.go.dev/github.com/cardinalby/go-conveyor#DynamicWeight) keeps the item's weight equal to
+the batch size.
+
+```go
+fetch := c.AddStage().SetLimit(300) // up to 300 messages
+
+c.Run(ctx, func(ctx context.Context) error {
+    batch, err := readBuffered(ctx) // (1) wait for one message, then take all that are buffered
+    if err != nil {
+        return err
+    }
+    size := conveyor.NewDynamicWeight(len(batch))
+
+    entered, err := fetch.TryMoveTo(ctx, size) // (2) fetch has room: enter at once
+    if err != nil {
+        return err
+    }
+    if !entered {
+        // (3) fetch is full: read more until the item is in
+        readCtx, stop := context.WithCancel(ctx)
+        defer stop()
+        more := c.StartingStage().RetainFor(ctx, func(context.Context) error {
+            for len(batch) < maxBatch {
+                msg, err := reader.Fetch(readCtx)
+                if err != nil {
+                    if readCtx.Err() != nil {
+                        return nil // stopped
+                    }
+                    return err
+                }
+                batch = append(batch, msg)
+                size.Set(len(batch))
+            }
+            return nil
+        })
+        if err := fetch.MoveTo(ctx, size); err != nil {
+            return err
+        }
+        stop()
+        if err := more.Wait(ctx); err != nil {
+            return err
+        }
+    }
+    // (4) the batch is complete: fetch more data for it
+    // ...
+})
+```
+
+- `RetainFor` keeps the read stage until the task returns. The next item is created after that, so only one item
+  reads at a time.
+- Don't use `batch` between `RetainFor` and `more.Wait`: the task writes to it.
+- **fetch** takes the weight the item has when it enters. Later `Set` calls change nothing: a message read after
+  that, before `stop` takes effect, is in the batch but not in the weight. `size.Weight()` returns what **fetch**
+  took.
+- A batch that grows needs more room. A batch heavier than the limit enters only an empty stage, so keep `maxBatch`
+  at or below the limit.
+- If the next node's limit counts items, leave out the `DynamicWeight`. The rest is the same, also for a fan-out.
+- To keep a partial batch on shutdown, derive `readCtx` from an `UntilShutdown` context
+  (see [partial batch](#commit-a-partial-batch)).
+- In the [Observer](guide/4_observability.md), the wait counts as `Waited` of **fetch**, as for a plain `MoveTo`.
 
 ## Optional steps
 

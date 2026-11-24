@@ -255,26 +255,38 @@ func (r *run) checkEnterOrder(it *item, target *unit) {
 // effect for that item at once, which is the same admission-only promise SetLimit makes (see setQueueSize).
 //
 // A move that fails while the item waits in the waiting room leaves it standing there with its queued slot; a retry
-// to the same node resumes waiting for the node from there, taking no second slot. The weight w is the call's: a
-// retry may bring another, and the one admitted is the one charged.
+// to the same node resumes waiting for the node from there, taking no second slot. The weight is the call's: a
+// retry may bring another, and the one admitted is the one charged. A DynamicWeight is read at every check, and the
+// weight of the check that passed is the one charged: mu is held from that check to the take, so a Set in between
+// counts as one after the entry (see DynamicWeight.fix).
 //
 // Caller holds mu and has passed checkEnterOrder.
-func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish bool, w int) error {
+func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish bool, cfg moveConfig) error {
+	if d := cfg.dyn; d != nil {
+		d.attach(r) // panics on a weight that has served its entry (misuse)
+		defer d.detach()
+	}
 	// Leaving a fan-out means seeing its work finish: that work is the node's body. This precedes even the step into
 	// the target's waiting room, since stepping aside would release the fan-out's slot while its work still runs.
 	if err := r.joinPending(ctx, it); err != nil {
 		return err
 	}
 	waitFrom := r.obsNow()
+	var w int // the weight of the last admission check
+	fits := func() bool {
+		w = cfg.load()
+		return r.canEnter(it, target, w)
+	}
 	if it.queuedAt != target.index {
 		for {
 			if err := r.waitUntil(ctx, it, func() bool {
-				return r.canEnter(it, target, w) || r.canEnterQueue(it, target)
+				return fits() || r.canEnterQueue(it, target)
 			}); err != nil {
 				return err
 			}
 			if r.canEnter(it, target, w) {
 				r.takeUnit(it, target, publish, w, waitFrom)
+				cfg.entered(w)
 				return nil
 			}
 			if r.canEnterQueue(it, target) {
@@ -288,10 +300,11 @@ func (r *run) enterUnit(ctx context.Context, it *item, target *unit, publish boo
 			// rather than step into a room that has no space.
 		}
 	}
-	if err := r.waitUntil(ctx, it, func() bool { return r.canEnter(it, target, w) }); err != nil {
+	if err := r.waitUntil(ctx, it, fits); err != nil {
 		return err
 	}
 	r.takeUnit(it, target, publish, w, waitFrom)
+	cfg.entered(w)
 	return nil
 }
 
@@ -347,10 +360,15 @@ func (r *run) leaveQueue(it *item, j int) {
 // hold: a declined attempt must not leave the item inside with no body to add to.
 //
 // Caller holds mu and has passed checkEnterOrder.
-func (r *run) tryEnterUnit(it *item, target *unit, publish bool, w int) (bool, error) {
+func (r *run) tryEnterUnit(it *item, target *unit, publish bool, cfg moveConfig) (bool, error) {
+	if d := cfg.dyn; d != nil {
+		d.attach(r) // panics on a weight that has served its entry (misuse)
+		defer d.detach()
+	}
 	if body := it.pending; body != nil && !body.idle() {
 		return false, nil
 	}
+	w := cfg.load()
 	if !r.canEnter(it, target, w) {
 		return false, nil
 	}
@@ -361,6 +379,7 @@ func (r *run) tryEnterUnit(it *item, target *unit, publish bool, w int) (bool, e
 		}
 	}
 	r.takeUnit(it, target, publish, w, noWait)
+	cfg.entered(w)
 	return true, nil
 }
 
