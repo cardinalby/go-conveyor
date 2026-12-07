@@ -26,8 +26,8 @@ type nodeHost interface {
 }
 
 // Build interprets spec into a fresh Conveyor: one AddStage/AddFanOut/AddPool/AddLane call per node/branch,
-// recursing into a lane's own interior nodes exactly like the top level, with WithName/SetLimit/SetQueueSize applied
-// from the spec, plus whatever options the caller passes through — see runtime.Manager.Run, which supplies
+// recursing into a lane's own interior nodes exactly like the top level, with WithStartingStageName, WithName,
+// SetLimit and SetQueueSize applied from the spec, plus whatever options the caller passes through — see runtime.Manager.Run, which supplies
 // WithDrainContext so its own force-stop button can cancel in-flight items on demand instead of leaving them to
 // finish on their own.
 //
@@ -38,6 +38,7 @@ func Build(spec Spec, options ...conveyor.Option) (*Built, error) {
 	if spec.ItemsLimit < 0 {
 		return nil, fmt.Errorf("itemsLimit %d: want >= 0", spec.ItemsLimit)
 	}
+	options = append([]conveyor.Option{conveyor.WithStartingStageName(spec.StartName)}, options...)
 	c := conveyor.New(options...).SetItemLimit(spec.ItemsLimit)
 	built := &Built{
 		Conveyor: c,

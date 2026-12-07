@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -339,6 +340,31 @@ func TestStartingStageHandle(t *testing.T) {
 	// Handles of one conveyor compare equal, so the events of the start stage match StartingStage().
 	if peak := rec.occ(c.StartingStage()).peak; peak != 1 {
 		t.Fatalf("observed peak of StartingStage() = %d, want 1", peak)
+	}
+}
+
+// TestStartingStageName: WithStartingStageName names the start stage in its handle, Observer events and item errors;
+// an empty name keeps "start".
+func TestStartingStageName(t *testing.T) {
+	if got := fmt.Sprint(New(WithStartingStageName("")).StartingStage()); got != "start" {
+		t.Fatalf("empty name: StartingStage name = %q, want %q", got, "start")
+	}
+
+	c, rec := newObserved(WithStartingStageName("read"))
+	if got := fmt.Sprint(c.StartingStage()); got != "read" {
+		t.Fatalf("StartingStage name = %q, want %q", got, "read")
+	}
+
+	boom := errors.New("boom")
+	err := runOnce(t, c, func(context.Context) error { return boom })
+	if got := itemFailure(t, err).Unit().String(); got != "read" {
+		t.Fatalf("item error unit = %q, want %q", got, "read")
+	}
+	if want := "item failed at read: boom"; !strings.HasPrefix(err.Error(), want) {
+		t.Fatalf("error = %q, want prefix %q", err, want)
+	}
+	if got := rec.occupiedUnits(); !slices.Contains(got, "read") || slices.Contains(got, "start") {
+		t.Fatalf("Observer units = %v, want %q and no %q", got, "read", "start")
 	}
 }
 

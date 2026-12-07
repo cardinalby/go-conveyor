@@ -159,7 +159,8 @@ func newNodeConfig(opts []NodeOption) nodeConfig {
 }
 
 // WithName names a node, so it shows up by that name in Observer events and in error messages. An unnamed node falls back to
-// a positional name that shifts when the topology changes around it.
+// a positional name that shifts when the topology changes around it. To name the conveyor's starting stage, pass
+// WithStartingStageName to New.
 func WithName(name string) NodeOption { return nameOption(name) }
 
 type nameOption string

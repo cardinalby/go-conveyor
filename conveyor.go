@@ -127,6 +127,8 @@ type Conveyor interface {
 	//
 	// Use it to match the stage in Observer events, or call Retain / RetainFor to keep its slot after the item moves on: the
 	// next item is not created until the hold is released or that work returns.
+	//
+	// It is named "start" in Observer events and error messages. Pass WithStartingStageName to New for another name.
 	StartingStage() RetainableStage
 
 	// DebugUnitOccupants reports, for every unit, exactly which items occupy its body and its waiting room right
@@ -184,7 +186,8 @@ type conveyor struct {
 	watchHook func(delta int)
 }
 
-// Option configures a Conveyor at creation. See New, WithDrainTimeout, WithDrainContext and WithObserver.
+// Option configures a Conveyor at creation. See New, WithDrainTimeout, WithDrainContext, WithObserver and
+// WithStartingStageName.
 type Option func(c *conveyor)
 
 // DrainContextFunc produces the context that bounds the drain of a shutdown. cause is the first item error,
@@ -226,13 +229,21 @@ func WithDrainContext(f DrainContextFunc) Option {
 	}
 }
 
+// WithStartingStageName names the conveyor's starting stage (see Conveyor.StartingStage) in Observer events and error
+// messages, for example "read" when the code before the first MoveTo reads the next batch. Without it, or with an
+// empty name, the stage is named "start".
+func WithStartingStageName(name string) Option {
+	return func(c *conveyor) { c.units[0].owner = startOwner{name: name} }
+}
+
 // New creates a conveyor with no nodes: add them with AddStage and AddFanOut, then call Run.
 func New(options ...Option) Conveyor {
 	c := &conveyor{}
 	root := &series{conveyor: c, id: 0}
 	c.series = root
 	c.allSeries = []*series{root}
-	// The implicit start stage: rank 0 of the root series, limit 1, so one item at a time is created.
+	// The implicit start stage: rank 0 of the root series, limit 1, so one item at a time is created. Built before the
+	// options run, so WithStartingStageName can rename it.
 	start := &unit{conveyor: c, owner: startOwner{}, kind: kindStart, index: 0}
 	start.limit.Store(1)
 	c.units = []*unit{start}
@@ -259,10 +270,16 @@ func (c *conveyor) SetItemLimit(n int) Conveyor {
 
 func (c *conveyor) ItemLimit() int { return int(c.itemLimit.Load()) }
 
-// startOwner names the implicit start stage in Observer events and error messages.
-type startOwner struct{}
+// startOwner names the implicit start stage in Observer events and error messages: the WithStartingStageName name,
+// or "start".
+type startOwner struct{ name string }
 
-func (startOwner) String() string { return "start" }
+func (o startOwner) String() string {
+	if o.name != "" {
+		return o.name
+	}
+	return "start"
+}
 
 // Defer registers fn on the root item ctx acts for (see the Conveyor interface): the item ctx carries, or for a lane
 // child the root item at the end of its owner chain (a child's owner is the item whose task group it runs in). Work

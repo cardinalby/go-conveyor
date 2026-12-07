@@ -183,8 +183,8 @@ function emitBody(
  * creates them implicitly: the conveyor's start stage and a lane's entrance. So a stage the user called "Write to DB"
  * reads `write_to_db := c.AddStage()` but `// <Write to DB work>`.
  *
- * Takes the editable Pipeline rather than the wire Spec because those two implicit names are display-only and so are
- * deliberately absent from the Spec, which mirrors Go's schema.go (see ../types/topology). */
+ * Takes the editable Pipeline rather than the wire Spec because a lane's entrance name is display-only and so is
+ * absent from the Spec, which mirrors Go's schema.go (see ../types/topology). */
 export function generateGoCode(pipeline: Pipeline): string {
   const newConveyor = pipeline.itemsLimit > 0 ? `c := conveyor.New().SetItemLimit(${pipeline.itemsLimit})` : "c := conveyor.New()";
   const declLines: string[] = [newConveyor];

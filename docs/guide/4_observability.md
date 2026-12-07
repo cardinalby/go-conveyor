@@ -5,12 +5,13 @@ To see which node of the pipeline is the bottleneck, give the conveyor an
 change: an item enters or leaves a node, a task starts or ends, work starts or stops waiting.
 
 Name the nodes with `WithName` if you chart them. An unnamed node gets a positional name (`"stage 2"`,
-`"fan-out 3.1"`) that changes when you insert a node in front of it.
+`"fan-out 3.1"`) that changes when you insert a node in front of it. The read stage is named `"start"`;
+`WithStartingStageName` gives it another name.
 
 ```go
-c := conveyor.New(conveyor.WithObserver(conveyor.Observer{
+c := conveyor.New(conveyor.WithStartingStageName("read"), conveyor.WithObserver(conveyor.Observer{
     Occupied: func(e conveyor.OccupiedEvent) {
-        node := e.Unit.String() // "fetch", "dbsWrite", "db1Write", ... or "start" for the read stage
+        node := e.Unit.String() // "read", "fetch", "dbsWrite", "db1Write", ...
         metrics.UpDownCounter("conveyor.node.occupied", e.Weight, "node", node)
         metrics.Histogram("conveyor.node.waited", e.Waited, "node", node)
     },

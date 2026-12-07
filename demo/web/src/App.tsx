@@ -306,15 +306,14 @@ function App() {
     }));
   }, []);
 
-  // The implicit start stage is not one of Pipeline.nodes, so renaming it is a plain field write. It is the one name
-  // that stays purely cosmetic even at Build time: go-conveyor's start unit is always "start" and takes no WithName
-  // (see conveyor.Conveyor.StartingStage), so nothing carries this into the Spec or the generated code.
+  // The implicit start stage is not one of Pipeline.nodes, so renaming it is a plain field write. toSpec carries it
+  // into the Spec, like a node's name (see conveyor.WithStartingStageName).
   const handleRenameStart = useCallback((name: string) => {
     setPipeline((p) => ({ ...p, startName: name }));
   }, []);
 
   // A lane's entrance, like the conveyor's own start, is not a node of Pipeline.nodes — it belongs to the lane branch
-  // that owns it. Also display-only: a lane's entrance unit is go-conveyor's own and takes no WithName.
+  // that owns it. Display-only: in go-conveyor a lane's entrance is the lane's own unit, named by the lane's WithName.
   const handleRenameEntrance = useCallback((laneId: string, name: string) => {
     setPipeline((p) => ({
       ...p,

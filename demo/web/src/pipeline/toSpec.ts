@@ -1,5 +1,6 @@
 import type { BranchNode, Pipeline, PipelineNode } from "../types/pipeline";
 import type { BranchSpec, NodeSpec, Spec } from "../types/topology";
+import { DEFAULT_START_NAME } from "./names";
 
 function branchToSpec(b: BranchNode): BranchSpec {
   if (b.kind === "pool") {
@@ -36,7 +37,13 @@ function nodesToSpec(nodes: PipelineNode[]): NodeSpec[] {
 
 /** Converts the editable build-mode graph into the wire Spec sent to WASM's "run" method. Recurses into a lane
  * branch's own nodes exactly like the top level, since NodeSpec/BranchSpec are the same mutually-recursive shape a
- * lane's interior chain uses (see ../types/topology). */
+ * lane's interior chain uses (see ../types/topology). The start stage gets its display name, "Read" until renamed,
+ * since the library's own default ("start") is not what the diagram shows. */
 export function toSpec(pipeline: Pipeline): Spec {
-  return { nodes: nodesToSpec(pipeline.nodes), startDelayMs: pipeline.startDelayMs, itemsLimit: pipeline.itemsLimit };
+  return {
+    nodes: nodesToSpec(pipeline.nodes),
+    startDelayMs: pipeline.startDelayMs,
+    startName: pipeline.startName || DEFAULT_START_NAME,
+    itemsLimit: pipeline.itemsLimit,
+  };
 }

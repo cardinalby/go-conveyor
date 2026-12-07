@@ -42,12 +42,14 @@ export interface NodeSpec {
 }
 
 /** A full pipeline topology: an ordered list of nodes, left to right. The implicit start stage is not part of
- * Nodes, but StartDelayMs configures the simulated time an item spends there before its first move. itemsLimit is
+ * Nodes, but StartDelayMs configures the simulated time an item spends there before its first move, and startName
+ * names it (see Go's conveyor.WithStartingStageName), so a run error names it as the diagram does. itemsLimit is
  * global rather than keyed to one node (see Go's conveyor.Conveyor.SetItemLimit): it caps how many items may be in
  * flight across the whole conveyor at once, on top of whatever capacity the nodes themselves admit. 0 means
  * unlimited. */
 export interface Spec {
   nodes: NodeSpec[];
   startDelayMs: number;
+  startName: string;
   itemsLimit: number;
 }
