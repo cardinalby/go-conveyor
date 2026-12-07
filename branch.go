@@ -22,11 +22,11 @@ import (
 // A Lane left without nodes still runs its work as child items: each one runs and finishes in the entrance, like a
 // root item of a conveyor with no nodes.
 //
-// The constructors are spelled out in each interface rather than only inherited from Branch, so that every
-// method carries the wording of its own kind and gets its own godoc anchor.
+// Pool and Lane do not embed Branch. They spell out the constructors, so that every method carries the wording of
+// its own kind and gets its own godoc anchor. They still satisfy Branch, because their method sets contain it.
 
-// Branch is what a FanOut's work is scheduled on: a Pool or a Lane. It is the task-construction surface the two
-// share, for code that builds work without caring which kind it got.
+// Branch is what a FanOut's work is scheduled on: a Pool or a Lane. Both satisfy it. It is the task-construction
+// surface the two share, for code that builds work without caring which kind it got.
 //
 // FanOut.Branches returns them in creation order. Type-assert to Pool or Lane for the kind's own methods.
 type Branch interface {
@@ -53,7 +53,7 @@ type Branch interface {
 // work queued there, also when the older item's next task is too heavy to fit yet. Work that has started is never
 // taken back.
 type Pool interface {
-	Branch
+	Unit
 
 	// SetLimit sets the total weight of this pool's tasks that may run at once (default 1; a task weighs 1 unless
 	// created with WithWeight), and returns the pool for chaining. An empty pool runs a task heavier than the limit
@@ -91,7 +91,6 @@ type Pool interface {
 // entrance slot to background work, so the child moves on but the lane creates no next child until that work
 // returns. Only a child of this lane may call it.
 type Lane interface {
-	Branch
 	RetainableStage
 
 	// AddStage adds an interior Stage to this lane. Chain SetLimit to let several children run its code at once.
